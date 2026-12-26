@@ -321,6 +321,9 @@ jobs:
   #    gate verified.
   # ------------------------------------------------------------------------
   build:
+    defaults:
+      run:
+        shell: bash
     name: Windows build · candidate bundle
     needs: [preflight, upstream, verify]
     runs-on: windows-latest
@@ -551,6 +554,7 @@ jobs:
   #    installed app would accept.
   # ------------------------------------------------------------------------
   sign:
+    if: needs.preflight.outputs.release_channel == 'draft' && github.ref_name == github.event.repository.default_branch
     name: Sign the update asset · Ed25519 (protected)
     needs: [preflight, build]
     runs-on: ubuntu-latest
