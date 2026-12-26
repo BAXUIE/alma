@@ -1,0 +1,113 @@
+name: OneBot fork · upstream version check (read-only)
+
+# A read-only heads-up. It answers one question: "is there an official stable
+# tag newer than the baseline this fork's patch series is pinned to?"
+#
+# It is deliberately powerless:
+#   * permissions: contents: read — it cannot push, tag, release or dispatch,
+#   * it never calls the build workflow and never creates a workflow run,
+#   * it writes nothing to the repository; the answer goes to the run summary
+#     and the job log,
+#   * a newer official version makes the job report "sync needed" — it is a
+#     prompt for a human to run scripts/onebot/sync-upstream.sh and then trigger
+#     onebot-release.yml by hand.
+#
+# Nothing here can start a build.
+
+on:
+  schedule:
+    # daily, off the hour
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: onebot-upstream-check
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Compare official tags with the pinned baseline
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      UPSTREAM_URL: ${{ vars.ALMA_UPSTREAM_URL || 'https://github.com/yetone/alma.git' }}
+    steps:
+      - name: Check out the fork (read-only, for the pinned manifest)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Probe official tags and compare
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+          die() { echo "::error title=upstream check::$1"; exit 1; }
+
+          manifest=".github/onebot/series-manifest.json"
+          [ -f "$manifest" ] || die "$manifest is missing from this fork"
+
+          pinned_tag="$(node -p "require('./$manifest').baseTag")"
+          pinned_commit="$(node -p "require('./$manifest').baseCommit")"
+          patch_version="$(node -p "require('./$manifest').patchVersion")"
+          [ -n "$pinned_tag" ] || die "the manifest has no baseTag"
+
+          raw="$(git ls-remote --tags "$UPSTREAM_URL")" || die "git ls-remote $UPSTREAM_URL failed"
+
+          latest="$(printf '%s\n' "$raw" \
+            | awk '{print $2}' \
+            | sed -n 's|^refs/tags/||p' \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+            | sort -V \
+            | tail -n 1)"
+          [ -n "$latest" ] || die "$UPSTREAM_URL exposes no stable vX.Y.Z tag"
+
+          latest_commit="$(printf '%s\n' "$raw" \
+            | awk -v r="refs/tags/$latest^{}" '$2 == r { print $1 }')"
+          if [ -z "$latest_commit" ]; then
+            latest_commit="$(printf '%s\n' "$raw" | awk -v r="refs/tags/$latest" '$2 == r { print $1 }')"
+          fi
+
+          pinned_remote_commit="$(printf '%s\n' "$raw" \
+            | awk -v r="refs/tags/$pinned_tag^{}" '$2 == r { print $1 }')"
+          if [ -z "$pinned_remote_commit" ]; then
+            pinned_remote_commit="$(printf '%s\n' "$raw" \
+              | awk -v r="refs/tags/$pinned_tag" '$2 == r { print $1 }')"
+          fi
+
+          echo "pinned baseline : $pinned_tag ($pinned_commit)"
+          echo "latest official : $latest ($latest_commit)"
+          echo "patch version   : $patch_version"
+
+          status="up to date"
+          moved="no"
+          if [ -n "$pinned_remote_commit" ] && [ "$pinned_remote_commit" != "$pinned_commit" ]; then
+            moved="yes"
+            status="attention: the pinned tag moved upstream"
+          elif [ "$latest" != "$pinned_tag" ]; then
+            status="sync needed: a newer official stable tag exists"
+          fi
+
+          {
+            echo "## Official upstream check (read-only)"
+            echo ""
+            echo "| item | value |"
+            echo "|---|---|"
+            echo "| pinned baseline (this fork) | \`$pinned_tag\` = \`$pinned_commit\` |"
+            echo "| latest official stable tag | \`$latest\` = \`$latest_commit\` |"
+            echo "| patch version | \`$patch_version\` |"
+            echo "| pinned tag moved upstream | **$moved** |"
+            echo "| status | $status |"
+            echo ""
+            echo "> This job is read-only. It starts no build, creates no release and"
+            echo "> writes nothing. To act on it, run \`bash scripts/onebot/sync-upstream.sh\`"
+            echo "> locally, review and push, then trigger \`onebot-release.yml\` by hand."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$status" != "up to date" ]; then
+            echo "::warning title=OneBot fork::$status ($latest)"
+          fi

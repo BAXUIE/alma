@@ -1,0 +1,2023 @@
+diff --git a/desktop-native/internal/app/app.go b/desktop-native/internal/app/app.go
+index de418ecaf910e06fdf4670de66b829ccfece0595..547b9d17a8137535f4c40e238e30bca4ae939c4c 100644
+--- a/desktop-native/internal/app/app.go
++++ b/desktop-native/internal/app/app.go
+@@ -306,6 +306,10 @@ func New() *App {
+ 	a.md.Reveal = &markdown.Reveal{Unit: markdown.ByWord, FrameRate: sfStreamFPS}
+ 	a.threadList.Key = func(i int) any { return a.visibleThreads()[i].ID }
+ 	a.herdrHearStartFailures()
++	// Isolated OneBot updater (pkgupd_isolated.go): its install result goes
++	// back to the UI goroutine through this App, so a failed install puts
++	// the failure on the About page and lets Restart come back.
++	isoPostUI = a.update
+ 	return a
+ }
+ 
+diff --git a/desktop-native/internal/app/k2_update_host.go b/desktop-native/internal/app/k2_update_host.go
+index 8975bc2792a8eed7e8c05c222d03d53ed492c80a..2dc5eafa05157078e68ca987093d400140d4d4ab 100644
+--- a/desktop-native/internal/app/k2_update_host.go
++++ b/desktop-native/internal/app/k2_update_host.go
+@@ -18,6 +18,9 @@ import (
+ 	"github.com/yetone/alma/desktop-native/internal/api"
+ )
+ 
++// k2UpdRelaunch is "Restart to update". In isolated mode pkgRelaunch runs
++// the isolated install (pkgupd_isolated.go).
++
+ // /api/update/* for the native app. In Electron the server answers them
+ // from electron-updater (`alma update`, the web UI); here the server
+ // forwards them (server-patches/k2-update-host.patch) to a loopback
+@@ -138,6 +141,31 @@ func (a *App) k2UpdServe(h *k2UpdHost) error {
+ 		// paired phone is that yes: the server says so (k2UpdSourceHeader)
+ 		// only for requests its phone tunnels carried, and the phone asks
+ 		// before it sends one.
++		if isoUpdConfigured() {
++			// Isolated OneBot build: the install runs only after one
++			// native confirmation, the phone's tap included; the
++			// confirmation k2UpdAsk gave is passed on so pkgRelaunch does
++			// not ask a second time.
++			source := "api"
++			if r.Header.Get(k2UpdSourceHeader) == "phone" {
++				source = "phone"
++				ready, _ := k2UpdOnUI(r.Context(), a, func() bool { return aboutUpd.status == "update-downloaded" })
++				if !ready {
++					k2UpdJSON(w, map[string]any{"status": "not-ready"})
++					return
++				}
++			}
++			if !k2UpdConfirm(a, source) {
++				log.Printf("update host: isolated quitAndInstall from %s declined by the user", source)
++				k2UpdJSON(w, map[string]any{"status": "declined"})
++				return
++			}
++			isoMarkConfirmed()
++			log.Printf("update host: isolated quitAndInstall from %s confirmed", source)
++			k2UpdJSON(w, map[string]any{"status": "installing"})
++			time.AfterFunc(time.Second, func() { a.update(a.k2UpdInstall) })
++			return
++		}
+ 		if r.Header.Get(k2UpdSourceHeader) == "phone" {
+ 			ready, _ := k2UpdOnUI(r.Context(), a, func() bool { return aboutUpd.status == "update-downloaded" })
+ 			if !ready {
+@@ -364,6 +392,11 @@ func (a *App) k2UpdInstall() {
+ 	u := &aboutUpd
+ 	if u.status != "update-downloaded" {
+ 		log.Printf("update host: install asked with nothing downloaded (%s)", u.status)
++		if isoUpdConfigured() {
++			// The confirmation that came with this request has nothing to
++			// install; never carry it over to a later one.
++			isoConfirmed.Store(false)
++		}
+ 		return
+ 	}
+ 	a.updRestartNow(func() { // upd_latest.go: into the staged one, at once
+@@ -393,12 +426,21 @@ func k2UpdAsk(a *App, source string) bool {
+ 	if s.restarting {
+ 		return true
+ 	}
++	// Isolated OneBot build: the confirmation says what really happens —
++	// the updater closes Alma itself, and running tasks cancel the install
++	// (retry when idle) — instead of the official updater's "Restart Alma
++	// / tasks will be interrupted".
++	msg, detail, installLabel := "Restart Alma to install the update?", "Requested by "+source+". Running tasks will be interrupted.", "Restart Now"
++	if isoUpdConfigured() {
++		msg, detail = isoConfirmCopy(source)
++		installLabel = "Install Now"
++	}
+ 	res, err := mygo.Dialog.Message(mygo.MessageOptions{
+ 		Parent:        s.parent,
+ 		Type:          mygo.MessageQuestion,
+-		Message:       "Restart Alma to install the update?",
+-		Detail:        "Requested by " + source + ". Running tasks will be interrupted.",
+-		Buttons:       []string{"Restart Now", "Later"},
++		Message:       msg,
++		Detail:        detail,
++		Buttons:       []string{installLabel, "Later"},
+ 		DefaultButton: 1,
+ 		CancelButton:  1,
+ 	})
+diff --git a/desktop-native/internal/app/pkgupd_isolated.go b/desktop-native/internal/app/pkgupd_isolated.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..cd6bca0f415ddf14dd8cc3a685270dd9f285361e
+--- /dev/null
++++ b/desktop-native/internal/app/pkgupd_isolated.go
+@@ -0,0 +1,701 @@
++package app
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"log"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"runtime"
++	"strings"
++	"sync/atomic"
++	"time"
++
++	"github.com/egoist/mygo"
++)
++
++// Isolated OneBot updater (native-v2 protocol).
++//
++// Selected only when ALMA_ONEBOT_UPDATE_DIR is set: an absolute directory
++// outside any production path that holds native.mjs. When it is set this
++// build updates ONLY through that protocol and never falls back to the
++// official updater (internal/nupdate or mygo.Updater): a rejection fails
++// the check instead of reaching the official feed.
++//
++// The protocol is: run the fixed system node with `<dir>/native.mjs <op>
++// [candidate-id]` (op = check | prepare | install | status). stdout is
++// one line of JSON: {ok, state, id?, version?, notes?, message?} with
++// state in idle | preparing | ready | installing | blocked | failed.
++//   - check triggers preparation in the background;
++//   - status is read-only;
++//   - prepare waits until the candidate is ready;
++//   - install is called only after the user's one native confirmation,
++//     and waits until the updater accepts it (state installing).
++//
++// The child is hidden (gd1HideConsole), runs off the UI goroutine, and a
++// failure leaves the running version in place: nothing quits.
++
++const isoUpdEnv = "ALMA_ONEBOT_UPDATE_DIR"
++
++// isoUpdStates are the states the protocol may answer with.
++var isoUpdStates = map[string]bool{
++	"idle": true, "preparing": true, "ready": true,
++	"installing": true, "blocked": true, "failed": true,
++}
++
++// isoUpdResult is the single line of JSON native.mjs prints.
++type isoUpdResult struct {
++	OK      bool   `json:"ok"`
++	State   string `json:"state"`
++	ID      string `json:"id,omitempty"`
++	Version string `json:"version,omitempty"`
++	Notes   string `json:"notes,omitempty"`
++	Message string `json:"message,omitempty"`
++}
++
++// isoCandidate is a pkgUpdate's isolated candidate: the fixed id a check
++// announced, carried to prepare and install.
++type isoCandidate struct {
++	id      string
++	version string // the version prepare reported when it became ready
++}
++
++// Seams for the tests.
++var (
++	// isoNodePath is the fixed system node that runs native.mjs. Never
++	// resolved through PATH: a planted node beside the isolated dir must
++	// not be picked.
++	isoNodePath = defaultIsoNode
++	// isoConfirm is the ONE native confirmation before native.mjs install.
++	isoConfirm = isoAskNative
++	// isoQuit is never called: an accepted isolated install is finished
++	// by the updater's worker, which closes Alma itself (WM_CLOSE) once
++	// its prechecks pass (running tasks abort the install). Kept as a
++	// seam so tests can prove Alma is not quit from here.
++	isoQuit = func() { mygo.App.Quit() }
++	// isoRunCmd runs `<node> <dir>/native.mjs <op> [id]` hidden and
++	// returns stdout.
++	isoRunCmd = isoRunNativeCmd
++	// isoPostUI runs fn on the UI goroutine (set to the App's update in New).
++	isoPostUI = func(fn func()) { fn() }
++	// isoStatusTimeout bounds the read-only status call.
++	isoStatusTimeout = 15 * time.Second
++	// isoCheckTimeout bounds one check call.
++	isoCheckTimeout = 60 * time.Second
++	// isoInstallTimeout bounds one install call (waiting for acceptance).
++	isoInstallTimeout = 60 * time.Second
++	// isoPrepareTimeout bounds how long prepare waits for the candidate
++	// to become ready, native.mjs's own wait included.
++	isoPrepareTimeout = 3 * time.Minute
++	// isoPreparePoll is how often prepare polls status while preparing.
++	isoPreparePoll = 500 * time.Millisecond
++	// isoInstallPoll is how often an accepted install's status is polled
++	// while the worker runs its prechecks and closes Alma itself.
++	isoInstallPoll = 2 * time.Second
++	// isoInstallWait bounds how long the About page shows the install as
++	// running before its state is reset (a stuck worker must not leave
++	// the UI on "Restarting…" forever).
++	isoInstallWait = 30 * time.Minute
++)
++
++// isoUpdConfigured reports whether the isolated updater is selected. Once
++// the environment names it, the app never uses any other updater.
++func isoUpdConfigured() bool {
++	return strings.TrimSpace(os.Getenv(isoUpdEnv)) != ""
++}
++
++// isoUpdDir resolves and validates ALMA_ONEBOT_UPDATE_DIR.
++func isoUpdDir() (string, error) {
++	raw := strings.TrimSpace(os.Getenv(isoUpdEnv))
++	if raw == "" {
++		return "", fmt.Errorf("isolated updater: %s is not set", isoUpdEnv)
++	}
++	if !filepath.IsAbs(raw) {
++		return "", fmt.Errorf("isolated updater: %s must be an absolute path: %q", isoUpdEnv, raw)
++	}
++	dir := filepath.Clean(raw)
++	if err := isoRejectProductionPath(dir); err != nil {
++		return "", err
++	}
++	st, err := os.Stat(filepath.Join(dir, "native.mjs"))
++	if err != nil || st.IsDir() {
++		return "", fmt.Errorf("isolated updater: %s has no native.mjs", dir)
++	}
++	return dir, nil
++}
++
++// isoRejectProductionPath refuses the running app, its resources, Alma's
++// user data/config/cache and any installed Alma (Alma.exe) directory: the
++// isolated updater never writes to or drives a production install.
++func isoRejectProductionPath(dir string) error {
++	if filepath.Dir(dir) == dir {
++		return fmt.Errorf("isolated updater: %q is a filesystem root, not an isolated directory", dir)
++	}
++	type prodPath struct{ label, path string }
++	bad := []prodPath{}
++	if exe, err := os.Executable(); err == nil && exe != "" {
++		bad = append(bad, prodPath{"the running Alma.exe directory", filepath.Dir(exe)})
++	}
++	if res, err := mygo.App.Path(mygo.PathResources); err == nil && res != "" {
++		bad = append(bad, prodPath{"Alma's resources directory", res})
++	}
++	if uc, err := os.UserConfigDir(); err == nil && uc != "" {
++		bad = append(bad,
++			prodPath{"Alma's user data directory", filepath.Join(uc, "Alma")},
++			prodPath{"Alma's config directory", filepath.Join(uc, "alma")})
++	}
++	if home, err := os.UserHomeDir(); err == nil && home != "" {
++		bad = append(bad, prodPath{"Alma's config directory", filepath.Join(home, ".config", "alma")})
++	}
++	// The official native updater's cache and the default install dirs.
++	if cd, err := os.UserCacheDir(); err == nil && cd != "" {
++		bad = append(bad, prodPath{"the official updater cache", filepath.Join(cd, "alma-native-updater")})
++	}
++	if la := os.Getenv("LOCALAPPDATA"); la != "" {
++		bad = append(bad, prodPath{"Alma's install directory", filepath.Join(la, "Programs", "Alma")})
++	}
++	if pf := os.Getenv("ProgramFiles"); pf != "" {
++		bad = append(bad, prodPath{"Alma's install directory", filepath.Join(pf, "Alma")})
++	}
++	for _, b := range bad {
++		if b.path == "" {
++			continue
++		}
++		if isoPathOverlaps(dir, b.path) {
++			return fmt.Errorf("isolated updater: %q overlaps %s (%s); refusing a production path", dir, b.label, b.path)
++		}
++	}
++	// Any directory that holds an installed Alma.exe is a production
++	// install, wherever it was put.
++	if st, err := os.Stat(filepath.Join(dir, "Alma.exe")); err == nil && !st.IsDir() {
++		return fmt.Errorf("isolated updater: %q holds Alma.exe; refusing a production path", dir)
++	}
++	// A packaged build's feed file beside the isolated dir is production too.
++	if st, err := os.Stat(filepath.Join(dir, "app-update.yml")); err == nil && !st.IsDir() {
++		return fmt.Errorf("isolated updater: %q holds app-update.yml; refusing a production path", dir)
++	}
++	return nil
++}
++
++// isoNormPath cleans p for overlap comparison; on Windows paths compare
++// case-insensitively, and symlinks are resolved where they exist.
++func isoNormPath(p string) string {
++	if p == "" {
++		return ""
++	}
++	p = filepath.Clean(p)
++	if real, err := filepath.EvalSymlinks(p); err == nil {
++		p = real
++	}
++	if runtime.GOOS == "windows" {
++		p = strings.ToLower(p)
++	}
++	return p
++}
++
++// isoPathOverlaps reports whether a and b are the same directory or one
++// is inside the other.
++func isoPathOverlaps(a, b string) bool {
++	a, b = isoNormPath(a), isoNormPath(b)
++	if a == "" || b == "" {
++		return false
++	}
++	if a == b {
++		return true
++	}
++	sep := string(filepath.Separator)
++	return strings.HasPrefix(a, strings.TrimSuffix(b, sep)+sep) ||
++		strings.HasPrefix(b, strings.TrimSuffix(a, sep)+sep)
++}
++
++// defaultIsoNode is the fixed system node: the OS's own install, never
++// one found on PATH or beside the isolated dir.
++func defaultIsoNode() string {
++	if runtime.GOOS == "windows" {
++		pf := os.Getenv("ProgramFiles")
++		if pf == "" {
++			pf = `C:\Program Files`
++		}
++		return filepath.Join(pf, "nodejs", "node.exe")
++	}
++	for _, p := range []string{"/usr/bin/node", "/usr/local/bin/node"} {
++		if st, err := os.Stat(p); err == nil && !st.IsDir() {
++			return p
++		}
++	}
++	return ""
++}
++
++// isoNodeExecutable is the node native.mjs is run with, checked to exist.
++func isoNodeExecutable() (string, error) {
++	p := isoNodePath()
++	if p == "" {
++		return "", errors.New("isolated updater: fixed system node not found")
++	}
++	if !filepath.IsAbs(p) {
++		return "", fmt.Errorf("isolated updater: node path %q is not absolute", p)
++	}
++	st, err := os.Stat(p)
++	if err != nil || st.IsDir() {
++		return "", fmt.Errorf("isolated updater: system node %q not found", p)
++	}
++	return p, nil
++}
++
++// isoOpTimeout is each op's own bound.
++func isoOpTimeout(op string) time.Duration {
++	switch op {
++	case "status":
++		return isoStatusTimeout
++	case "check":
++		return isoCheckTimeout
++	case "prepare":
++		return isoPrepareTimeout + 10*time.Second
++	default: // install
++		return isoInstallTimeout
++	}
++}
++
++// isoNewCmd builds the hidden child process for one protocol call:
++// `<node> <dir>/native.mjs <op> [id]`, working directory the isolated dir,
++// stdin closed, no console window.
++func isoNewCmd(dir, op, id string) (*exec.Cmd, context.CancelFunc, error) {
++	node, err := isoNodeExecutable()
++	if err != nil {
++		return nil, nil, err
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), isoOpTimeout(op))
++	args := []string{filepath.Join(dir, "native.mjs"), op}
++	if id != "" {
++		args = append(args, id)
++	}
++	cmd := exec.CommandContext(ctx, node, args...)
++	cmd.Dir = dir
++	cmd.Env = os.Environ()
++	cmd.Stdin = nil
++	gd1HideConsole(cmd) // keep the helper Node from opening a console window
++	return cmd, cancel, nil
++}
++
++// isoRunNativeCmd runs one protocol call and returns its stdout.
++func isoRunNativeCmd(dir, op, id string) ([]byte, error) {
++	cmd, cancel, err := isoNewCmd(dir, op, id)
++	if err != nil {
++		return nil, err
++	}
++	defer cancel()
++	var out, errb bytes.Buffer
++	cmd.Stdout = &out
++	cmd.Stderr = &errb
++	err = cmd.Run()
++	if err != nil {
++		msg := strings.TrimSpace(errb.String())
++		if i := strings.LastIndex(msg, "\n"); i >= 0 && len(msg) > 400 {
++			msg = msg[i+1:]
++		}
++		if msg == "" {
++			return out.Bytes(), fmt.Errorf("native.mjs %s: %w", op, err)
++		}
++		return out.Bytes(), fmt.Errorf("native.mjs %s: %w: %s", op, err, msg)
++	}
++	return out.Bytes(), nil
++}
++
++// isoParseOutput parses stdout, which the protocol makes one line of JSON.
++func isoParseOutput(op string, out []byte) (*isoUpdResult, error) {
++	s := strings.TrimSpace(string(out))
++	if s == "" {
++		return nil, fmt.Errorf("native.mjs %s: empty output", op)
++	}
++	nonEmpty := 0
++	line := ""
++	for _, l := range strings.Split(s, "\n") {
++		if t := strings.TrimSpace(l); t != "" {
++			nonEmpty++
++			line = t
++		}
++	}
++	if nonEmpty != 1 {
++		return nil, fmt.Errorf("native.mjs %s: want one line of JSON, got %d lines", op, nonEmpty)
++	}
++	var r isoUpdResult
++	if err := json.Unmarshal([]byte(line), &r); err != nil {
++		return nil, fmt.Errorf("native.mjs %s: bad JSON: %w", op, err)
++	}
++	if !isoUpdStates[r.State] {
++		return nil, fmt.Errorf("native.mjs %s: unknown state %q", op, r.State)
++	}
++	return &r, nil
++}
++
++// isoCall runs one protocol op and parses its answer.
++func isoCall(op, id string) (*isoUpdResult, error) {
++	dir, err := isoUpdDir()
++	if err != nil {
++		return nil, err
++	}
++	out, err := isoRunCmd(dir, op, id)
++	res, perr := isoParseOutput(op, out)
++	if perr != nil {
++		if err != nil {
++			return nil, err
++		}
++		return nil, perr
++	}
++	if err != nil && res.OK {
++		return nil, err
++	}
++	return res, nil
++}
++
++// isoResultError turns an !ok answer into an error message.
++func isoResultError(op string, r *isoUpdResult) error {
++	msg := r.Message
++	if msg == "" {
++		msg = "state " + r.State
++	}
++	return fmt.Errorf("isolated updater %s: %s", op, msg)
++}
++
++// isoCheck is pkgCheck in isolated mode: native.mjs check. It triggers
++// preparation in the background and answers what is coming.
++func isoCheck(_ context.Context) (*pkgUpdate, error) {
++	res, err := isoCall("check", "")
++	if err != nil {
++		return nil, err
++	}
++	if !res.OK {
++		return nil, isoResultError("check", res)
++	}
++	switch res.State {
++	case "idle":
++		return nil, nil
++	case "preparing", "ready":
++		return &pkgUpdate{Version: res.Version, Notes: res.Notes, iso: &isoCandidate{id: res.ID, version: res.Version}}, nil
++	case "installing":
++		return nil, errors.New("isolated updater: an update is already being installed")
++	}
++	return nil, isoResultError("check", res)
++}
++
++// isoAwaitCandidate waits for the preparation a check started to settle:
++// native.mjs check only triggers it and answers preparing at once (an
++// up-to-date install included, with no id or version). Polling status
++// (read-only) tells which it is: ready is the update, idle is up to
++// date, failed or blocked is an error. Without this an up-to-date build
++// would be shown as an update with an empty version.
++func isoAwaitCandidate(ctx context.Context) (*pkgUpdate, error) {
++	for {
++		select {
++		case <-ctx.Done():
++			return nil, fmt.Errorf("isolated updater: preparation did not finish in time (%v)", ctx.Err())
++		case <-time.After(isoPreparePoll):
++		}
++		st, err := isoCall("status", "")
++		if err != nil {
++			return nil, err
++		}
++		if !st.OK {
++			return nil, isoResultError("status", st)
++		}
++		switch st.State {
++		case "preparing":
++			continue
++		case "ready":
++			return &pkgUpdate{Version: st.Version, Notes: st.Notes, iso: &isoCandidate{id: st.ID, version: st.Version}}, nil
++		case "idle":
++			return nil, nil
++		case "installing":
++			return nil, errors.New("isolated updater: an update is already being installed")
++		default:
++			return nil, isoResultError("status", st)
++		}
++	}
++}
++
++// isoPrepare is pkgUpdate.Install in isolated mode: native.mjs prepare
++// with the fixed candidate id, waiting until it is ready. It never marks
++// an install-on-quit (ge1): isolated installs are only ever started by
++// the user's confirmed install.
++func isoPrepare(ctx context.Context, want *isoCandidate, progress func(done, total int64)) error {
++	if progress != nil {
++		progress(0, 0)
++	}
++	id := ""
++	if want != nil {
++		id = want.id
++	}
++	dueAt := time.Now().Add(isoPrepareTimeout)
++	res, err := isoCall("prepare", id)
++	if err != nil {
++		return err
++	}
++	for {
++		if !res.OK {
++			return isoResultError("prepare", res)
++		}
++		switch res.State {
++		case "ready":
++			// The fixed candidate: the id stays the one the check named.
++			if id != "" && res.ID == "" {
++				return fmt.Errorf("isolated updater: prepare returned no candidate id (want %q)", id)
++			}
++			if id != "" && res.ID != "" && res.ID != id {
++				return fmt.Errorf("isolated updater: candidate changed during prepare (want %q, got %q)", id, res.ID)
++			}
++			if want != nil {
++				want.id, want.version = res.ID, res.Version
++			}
++			return nil
++		case "preparing":
++			// prepare waits until ready; if it answered before that, poll
++			// status (read-only) until it is.
++			if time.Now().After(dueAt) || ctx.Err() != nil {
++				return errors.New("isolated updater: prepare did not become ready in time")
++			}
++			select {
++			case <-ctx.Done():
++				return ctx.Err()
++			case <-time.After(isoPreparePoll):
++			}
++			res, err = isoCall("status", "")
++			if err != nil {
++				return err
++			}
++		default:
++			return isoResultError("prepare", res)
++		}
++	}
++}
++
++// isoMarkConfirmed records that the native confirmation was just given
++// (k2_update_host.go asks with k2UpdAsk, which is that confirmation), so
++// pkgRelaunch's isolated install does not ask a second time.
++func isoMarkConfirmed() { isoConfirmed.Store(true) }
++
++var (
++	isoConfirmed  atomic.Bool // the single native confirmation is already given
++	isoInstalling atomic.Bool // one isolated install is under way
++)
++
++// isoConfirmCopy is the native confirmation's copy: the updater's worker
++// closes Alma itself (WM_CLOSE), installs the update and opens Alma
++// again. Running tasks do not hold the install: the worker aborts it and
++// the candidate stays ready for another try once Alma is idle.
++func isoConfirmCopy(source string) (message, detail string) {
++	message = "Install the prepared update?"
++	detail = "The OneBot updater closes Alma itself, installs the update and opens Alma again. If tasks are running, the install is cancelled — try again once Alma is idle."
++	if source != "" {
++		detail = "Requested by " + source + ". " + detail
++	}
++	return message, detail
++}
++
++// isoAskNative is the one native confirmation before native.mjs install:
++// Install Now / Later, Later is the default and the cancel button.
++func isoAskNative() bool {
++	msg, detail := isoConfirmCopy("")
++	res, err := mygo.Dialog.Message(mygo.MessageOptions{
++		Type:          mygo.MessageQuestion,
++		Message:       msg,
++		Detail:        detail,
++		Buttons:       []string{"Install Now", "Later"},
++		DefaultButton: 1,
++		CancelButton:  1,
++	})
++	if err != nil || res.Button != 0 {
++		return false
++	}
++	lcNoteQuit("update-install:isolated:confirmed", nil)
++	return true
++}
++
++// isoInstallAndQuit is pkgRelaunch in isolated mode (pkgupd_updater.go):
++// called on the UI goroutine with aboutUpd restarting. It starts the
++// install off the UI goroutine so a slow native.mjs never blocks the UI:
++// one native confirmation (unless k2_update_host.go already asked), then
++// native.mjs install with the fixed candidate id, waiting for the
++// updater to accept (state installing).
++//
++// Accepting is not the end: the answer only says the worker was started.
++// That worker then checks Alma's active threads — running tasks abort the
++// install (candidate stays ready for a retry when idle) — and otherwise
++// closes Alma itself (WM_CLOSE) to swap the build. So Alma is NOT quit
++// from here. An accepted install is followed by isoWatchInstall (status
++// polling); a declined, busy (blocked/preparing) or failed one leaves
++// the running version where it is and says why.
++func isoInstallAndQuit() {
++	u := &aboutUpd
++	up := u.pending
++	if u.status != "update-downloaded" || up == nil || up.iso == nil || up.iso.id == "" {
++		log.Printf("isolated updater: restart asked with nothing ready (%s)", u.status)
++		u.restarting = false
++		return
++	}
++	if !isoInstalling.CompareAndSwap(false, true) {
++		log.Printf("isolated updater: an install is already in progress")
++		return
++	}
++	id, version := up.iso.id, up.Version
++	confirmed := isoConfirmed.Swap(false)
++	go func() {
++		if !confirmed {
++			if !isoConfirm() {
++				log.Printf("isolated updater: install declined by the user")
++				isoInstalling.Store(false) // released before the UI sees the end of the attempt
++				isoPostUI(func() { aboutUpd.restarting = false })
++				return
++			}
++		}
++		if _, err := isoInstallAccepted(id, version); err != nil {
++			log.Printf("isolated updater: %v", err)
++			isoInstalling.Store(false) // released before the UI sees the failure
++			isoPostUI(func() { isoInstallFailed(err.Error()) })
++			return
++		}
++		// Accepted: the worker owns the rest (checks active threads —
++		// running tasks abort it — closes Alma, swaps, reopens). Go does
++		// not quit; it watches status.
++		log.Printf("isolated updater: install of %s accepted; the updater closes Alma itself", id)
++		isoPostUI(isoInstallAcceptedUI)
++		isoWatchInstall()
++	}()
++}
++
++// isoInstallAcceptedUI is the About page while the worker runs an accepted
++// install: Restarting… stays, and the detail says the updater closes Alma
++// itself — and that running tasks cancel this install (retry when idle).
++func isoInstallAcceptedUI() {
++	u := &aboutUpd
++	u.restarting = true
++	u.detail = "Installing — the updater closes Alma itself and opens Alma again. If tasks are running, the install is cancelled — try again once Alma is idle."
++	u.downloadErr = ""
++}
++
++// isoWatchInstall follows an accepted install, off the UI goroutine, by
++// polling status (read-only). Go never quits for the worker, so the
++// outcomes that can be seen here reset the UI instead of leaving it on
++// "Restarting…":
++//   - installing / idle -> the worker is still at it (idle: the swap is
++//     done and the worker is closing and reopening Alma); keep waiting;
++//   - ready             -> aborted (e.g. running tasks): the candidate
++//     stays ready, Restart comes back with the reason;
++//   - failed / blocked  -> the install failed or rolled back: error on
++//     the About page, Restart comes back;
++//   - isoInstallWait    -> reset the UI so it never sticks.
++func isoWatchInstall() {
++	dueAt := time.Now().Add(isoInstallWait)
++	for {
++		time.Sleep(isoInstallPoll)
++		if !isoUpdConfigured() {
++			// The isolated updater was unselected (tests): stop watching.
++			isoInstalling.Store(false)
++			return
++		}
++		if time.Now().After(dueAt) {
++			isoInstalling.Store(false) // released before the UI sees the end
++			isoPostUI(func() { isoInstallFailed("isolated updater: the install did not finish in time") })
++			return
++		}
++		st, err := isoCall("status", "")
++		if err != nil {
++			continue // transient (the updater may be mid-write): the wait bounds it
++		}
++		switch {
++		case st.OK && (st.State == "installing" || st.State == "idle"):
++			continue
++		case st.OK && st.State == "ready":
++			// Aborted: the candidate is still ready for another try.
++			isoInstalling.Store(false)
++			msg := st.Message
++			if msg == "" {
++				msg = "install aborted by the updater"
++			}
++			isoPostUI(func() { isoInstallAborted(msg) })
++			return
++		default:
++			msg := st.Message
++			if msg == "" {
++				msg = "isolated updater install failed (" + st.State + ")"
++			}
++			isoInstalling.Store(false)
++			isoPostUI(func() { isoInstallFailed(msg) })
++			return
++		}
++	}
++}
++
++// isoInstallAborted resets the About page after the updater aborted the
++// install (e.g. running tasks): the candidate stays ready, Restart comes
++// back and the reason is shown.
++func isoInstallAborted(msg string) {
++	u := &aboutUpd
++	u.restarting = false
++	u.status = "update-downloaded"
++	u.detail = msg
++	u.downloadErr = ""
++}
++
++// isoInstallAccepted runs native.mjs install <id> and reports whether the
++// updater accepted it: state installing with ok, the same candidate id
++// and (when given) the same version. A busy updater (preparing, blocked)
++// or a changed candidate is a failure, never a quit.
++func isoInstallAccepted(id, version string) (*isoUpdResult, error) {
++	// Fixed candidate check first: status is read-only and says whether
++	// the candidate is still the ready one.
++	st, err := isoCall("status", "")
++	if err != nil {
++		return nil, err
++	}
++	if !st.OK {
++		return nil, isoResultError("status", st)
++	}
++	if st.State != "ready" {
++		return nil, fmt.Errorf("isolated updater is busy (%s); not installing", st.State)
++	}
++	if st.ID != id {
++		return nil, fmt.Errorf("isolated updater: candidate changed (want %q, got %q)", id, st.ID)
++	}
++	if version != "" && st.Version != "" && st.Version != version {
++		return nil, fmt.Errorf("isolated updater: version changed (want %q, got %q)", version, st.Version)
++	}
++	res, err := isoCall("install", id)
++	if err != nil {
++		return nil, err
++	}
++	if !res.OK {
++		return nil, isoResultError("install", res)
++	}
++	if res.State != "installing" {
++		msg := res.Message
++		if msg == "" {
++			msg = "state " + res.State
++		}
++		return nil, fmt.Errorf("isolated updater did not accept the install (%s): %s", res.State, msg)
++	}
++	if res.ID != "" && res.ID != id {
++		return nil, fmt.Errorf("isolated updater: install answered for candidate %q, want %q", res.ID, id)
++	}
++	if res.Version != "" && version != "" && res.Version != version {
++		return nil, fmt.Errorf("isolated updater: install answered for version %q, want %q", res.Version, version)
++	}
++	return res, nil
++}
++
++// isoInstallFailed puts the failure on the About page and lets the Restart
++// button come back; the running version stays.
++func isoInstallFailed(msg string) {
++	u := &aboutUpd
++	u.restarting = false
++	u.status, u.detail, u.downloadErr = "error", msg, msg
++}
++
++// isoResetForTests clears the package state between tests.
++func isoResetForTests() {
++	isoConfirmed.Store(false)
++	isoInstalling.Store(false)
++}
+diff --git a/desktop-native/internal/app/pkgupd_isolated_other_test.go b/desktop-native/internal/app/pkgupd_isolated_other_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..889bae2fe5f185f6801c0c6b1c3fadfd6abe58d4
+--- /dev/null
++++ b/desktop-native/internal/app/pkgupd_isolated_other_test.go
+@@ -0,0 +1,12 @@
++//go:build !windows
++
++package app
++
++import (
++	"os/exec"
++	"testing"
++)
++
++func isoCheckHidden(t *testing.T, cmd *exec.Cmd) {
++	t.Helper()
++}
+diff --git a/desktop-native/internal/app/pkgupd_isolated_test.go b/desktop-native/internal/app/pkgupd_isolated_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..ade9d802f621c309be78b64f706bff512d750692
+--- /dev/null
++++ b/desktop-native/internal/app/pkgupd_isolated_test.go
+@@ -0,0 +1,995 @@
++package app
++
++import (
++	"context"
++	"encoding/json"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++// isoStubScript is a stand-in native.mjs for the tests: the same protocol
++// as the real one, driven by files beside it so the test can steer it.
++//   - check triggers preparation (state goes preparing, ready after
++//     control.delayMs);
++//   - status is read-only;
++//   - prepare answers preparing until the candidate is ready;
++//   - install accepts only the fixed candidate id, when ready.
++const isoStubScript = `
++import { readFileSync, writeFileSync, appendFileSync, existsSync } from 'node:fs';
++import { dirname, join } from 'node:path';
++import { fileURLToPath } from 'node:url';
++
++const dir = dirname(fileURLToPath(import.meta.url));
++const statePath = join(dir, 'state.json');
++const ctlPath = join(dir, 'control.json');
++const logPath = join(dir, 'calls.log');
++const op = process.argv[2] || '';
++const arg = process.argv[3] || '';
++
++function load(p, d) { try { return existsSync(p) ? JSON.parse(readFileSync(p, 'utf8')) : d; } catch { return d; } }
++function save(s) { writeFileSync(statePath, JSON.stringify(s)); }
++function out(o) { process.stdout.write(JSON.stringify(o) + '\n'); }
++function finish(o) { out(o); process.exit(o.ok ? 0 : 1); }
++
++appendFileSync(logPath, JSON.stringify({ op, arg }) + '\n');
++const ctl = load(ctlPath, {});
++const cur = load(statePath, { state: 'idle' });
++if (ctl.force) finish(ctl.force);
++
++function backbone() {
++  if (cur.state === 'preparing' && Date.now() >= (cur.readyAt || 0)) return cur.settle === 'idle' ? 'idle' : 'ready';
++  return cur.state;
++}
++
++if (ctl.badOutput) { process.stdout.write('{"ok":true, broken\n'); process.exit(0); }
++if (ctl.twoLines) { process.stdout.write('{"ok":true,"state":"idle"}\n{"ok":true,"state":"idle"}\n'); process.exit(0); }
++
++if (op === 'check') {
++  if (ctl.checkFail) finish({ ok: false, state: 'failed', message: 'check failed by control' });
++  if (ctl.noUpdate) finish({ ok: true, state: 'idle' });
++  if (ctl.triggerOnly) {
++    // the real native.mjs: trigger the background preparation, answer
++    // preparing at once with no candidate yet
++    const idle = ctl.settle === 'idle';
++    const next = idle
++      ? { state: 'preparing', id: null, version: null, readyAt: Date.now() + (ctl.delayMs || 120), settle: 'idle' }
++      : { state: 'preparing', id: 'cand-1', version: '0.4.3080-onebot.1', notes: 'OneBot notes', readyAt: Date.now() + (ctl.delayMs || 120), settle: 'ready' };
++    save(next);
++    finish({ ok: true, state: 'preparing', notes: 'prepare-started' });
++  }
++  if (!cur.state || cur.state === 'idle') {
++    const next = { state: 'preparing', id: 'cand-1', version: '0.4.3080-onebot.1', notes: 'OneBot notes', readyAt: Date.now() + (ctl.delayMs || 150) };
++    save(next);
++    finish({ ok: true, state: 'preparing', id: next.id, version: next.version, notes: next.notes });
++  }
++  const st = backbone();
++  finish({ ok: true, state: st, id: cur.id, version: cur.version, notes: cur.notes, message: cur.message });
++}
++
++if (op === 'status') {
++  const st = backbone();
++  if (st === 'idle') finish({ ok: true, state: 'idle', notes: 'up-to-date' });
++  finish({ ok: true, state: st, id: cur.id, version: cur.version, notes: cur.notes, message: cur.message });
++}
++
++if (op === 'prepare') {
++  const st = backbone();
++  if (st === 'preparing') finish({ ok: true, state: 'preparing', id: cur.id, version: cur.version });
++  if (st === 'ready') finish({ ok: true, state: 'ready', id: cur.id, version: cur.version });
++  finish({ ok: true, state: st, id: cur.id, version: cur.version });
++}
++
++if (op === 'install') {
++  if (ctl.blockInstall) finish({ ok: true, state: 'blocked', message: 'another operation is running', id: cur.id, version: cur.version });
++  if (ctl.failInstall) finish({ ok: false, state: 'failed', message: 'install refused by control', id: cur.id, version: cur.version });
++  const st = backbone();
++  if (st !== 'ready') finish({ ok: true, state: st, message: 'busy: ' + st, id: cur.id, version: cur.version });
++  if (arg !== cur.id) finish({ ok: true, state: 'failed', message: 'candidate mismatch: ' + arg, id: cur.id, version: cur.version });
++  save({ state: 'installing', id: cur.id, version: cur.version });
++  finish({ ok: true, state: 'installing', id: cur.id, version: cur.version });
++}
++
++finish({ ok: false, state: 'failed', message: 'unknown op ' + op });
++`
++
++// isoTestEnv makes an isolated dir with the stub native.mjs, points
++// ALMA_ONEBOT_UPDATE_DIR at it and seams the dialogs/quit.
++type isoTestEnv struct {
++	dir      string
++	confirms atomic.Int32
++	confirm  atomic.Bool
++	quits    atomic.Int32
++	app      *App
++	drain    func()
++}
++
++// isoTestDir is a temp dir OUTSIDE Alma's config/data (this session's
++// TMP sits under .config/alma/scratch, which the production-path check
++// refuses, rightly): under the user cache dir, removed after the test.
++func isoTestDir(t *testing.T) string {
++	t.Helper()
++	base, err := os.UserCacheDir()
++	if err != nil || base == "" || isoPathOverlaps(base, mustUserConfigDir()) {
++		base = os.TempDir()
++	}
++	dir, err := os.MkdirTemp(base, "alma-iso-test-*")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() {
++		// A stub node (cwd = dir) may still be exiting when the test ends:
++		// retry until the directory is really gone.
++		for i := 0; i < 50; i++ {
++			_ = os.RemoveAll(dir)
++			if _, err := os.Stat(dir); os.IsNotExist(err) {
++				return
++			}
++			time.Sleep(20 * time.Millisecond)
++		}
++	})
++	return dir
++}
++
++func mustUserConfigDir() string {
++	d, _ := os.UserConfigDir()
++	return d
++}
++
++func newIsoTestEnv(t *testing.T) *isoTestEnv {
++	t.Helper()
++	dir := isoTestDir(t)
++	if err := os.WriteFile(filepath.Join(dir, "native.mjs"), []byte(isoStubScript), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv(isoUpdEnv, dir)
++	isoResetForTests()
++
++	prevUpd := aboutUpd
++	prevConfirm, prevQuit, prevPost := isoConfirm, isoQuit, isoPostUI
++	prevPoll, prevStatusTimeout := isoPreparePoll, isoStatusTimeout
++	prevCheck, prevInstall := isoCheckTimeout, isoInstallTimeout
++	prevInstallPoll, prevInstallWait := isoInstallPoll, isoInstallWait
++	t.Cleanup(func() {
++		// Unselect the isolated updater first: a watch goroutine an accepted
++		// install left running sees it and stops before the seams go back.
++		_ = os.Unsetenv(isoUpdEnv)
++		aboutUpd = prevUpd
++		isoConfirm, isoQuit, isoPostUI = prevConfirm, prevQuit, prevPost
++		isoPreparePoll, isoStatusTimeout = prevPoll, prevStatusTimeout
++		isoCheckTimeout, isoInstallTimeout = prevCheck, prevInstall
++		isoInstallPoll, isoInstallWait = prevInstallPoll, prevInstallWait
++		isoResetForTests()
++	})
++
++	e := &isoTestEnv{dir: dir}
++	e.confirm.Store(true)
++	isoConfirm = func() bool {
++		e.confirms.Add(1)
++		return e.confirm.Load()
++	}
++	isoQuit = func() { e.quits.Add(1) }
++	isoPreparePoll = 20 * time.Millisecond
++	isoStatusTimeout = 10 * time.Second
++	isoInstallPoll = 10 * time.Millisecond
++
++	a := New()
++	q := make(chan func(), 256)
++	a.post = func(fn func()) {
++		select {
++		case q <- fn:
++		default:
++		}
++	}
++	drain := func() {
++		for {
++			select {
++			case fn := <-q:
++				fn()
++			default:
++				return
++			}
++		}
++	}
++	isoPostUI = a.update
++	e.app = a
++	e.drain = drain
++	return e
++}
++
++func (e *isoTestEnv) control(t *testing.T, v map[string]any) {
++	t.Helper()
++	b, _ := json.Marshal(v)
++	if err := os.WriteFile(filepath.Join(e.dir, "control.json"), b, 0o644); err != nil {
++		t.Fatal(err)
++	}
++}
++
++// calls returns the (op, arg) pairs the stub native.mjs was run with.
++func (e *isoTestEnv) calls(t *testing.T) [][2]string {
++	t.Helper()
++	b, err := os.ReadFile(filepath.Join(e.dir, "calls.log"))
++	if err != nil {
++		return nil
++	}
++	var out [][2]string
++	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
++		if line == "" {
++			continue
++		}
++		var c struct{ Op, Arg string }
++		_ = json.Unmarshal([]byte(line), &c)
++		out = append(out, [2]string{c.Op, c.Arg})
++	}
++	return out
++}
++
++func (e *isoTestEnv) count(t *testing.T, op string) int {
++	n := 0
++	for _, c := range e.calls(t) {
++		if c[0] == op {
++			n++
++		}
++	}
++	return n
++}
++
++func (e *isoTestEnv) waitFor(t *testing.T, what string, cond func() bool) {
++	t.Helper()
++	endAt := time.Now().Add(10 * time.Second)
++	for !cond() {
++		e.drain()
++		if time.Now().After(endAt) {
++			t.Fatalf("timed out waiting for %s", what)
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++	e.drain()
++}
++
++// The isolated updater is selected only by ALMA_ONEBOT_UPDATE_DIR, must be
++// an absolute directory that holds native.mjs, and a production path is
++// refused.
++func TestIsoUpdSelectionAndPathChecks(t *testing.T) {
++	t.Setenv(isoUpdEnv, "")
++	if isoUpdConfigured() {
++		t.Fatal("empty env must not select the isolated updater")
++	}
++
++	e := newIsoTestEnv(t)
++	if !isoUpdConfigured() {
++		t.Fatal("env set must select the isolated updater")
++	}
++	dir, err := isoUpdDir()
++	if err != nil || dir != filepath.Clean(e.dir) {
++		t.Fatalf("isoUpdDir = %q, %v", dir, err)
++	}
++
++	// Relative path: refused.
++	t.Setenv(isoUpdEnv, "relative/dir")
++	if _, err := isoUpdDir(); err == nil || !strings.Contains(err.Error(), "absolute") {
++		t.Fatalf("relative path: %v", err)
++	}
++	if _, err := pkgCheck(context.Background()); err == nil {
++		t.Fatal("relative path: check must fail instead of falling back")
++	}
++
++	// Production paths: refused (Alma.exe beside the dir; config dir).
++	prod := isoTestDir(t)
++	if err := os.WriteFile(filepath.Join(prod, "Alma.exe"), []byte("MZ"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(prod, "native.mjs"), []byte(""), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv(isoUpdEnv, prod)
++	if _, err := isoUpdDir(); err == nil || !strings.Contains(err.Error(), "production path") {
++		t.Fatalf("production dir: %v", err)
++	}
++	if _, err := pkgCheck(context.Background()); err == nil || !strings.Contains(err.Error(), "production path") {
++		t.Fatalf("production dir check: %v", err)
++	}
++	if uc, err := os.UserConfigDir(); err == nil && uc != "" {
++		t.Setenv(isoUpdEnv, filepath.Join(uc, "Alma"))
++		if _, err := isoUpdDir(); err == nil || !strings.Contains(err.Error(), "production path") {
++			t.Fatalf("Alma user data dir: %v", err)
++		}
++	}
++
++	// Missing native.mjs: refused.
++	empty := isoTestDir(t)
++	t.Setenv(isoUpdEnv, empty)
++	if _, err := isoUpdDir(); err == nil || !strings.Contains(err.Error(), "native.mjs") {
++		t.Fatalf("dir without native.mjs: %v", err)
++	}
++
++	// Never the official updater while isolated is selected, even when
++	// its config is bad.
++	if pkgNativeUpdater() != nil {
++		t.Fatal("isolated mode must not load the official native updater")
++	}
++	t.Setenv(isoUpdEnv, "relative/dir")
++	if !pkgUpdatesEnabled() {
++		t.Fatal("isolated mode is the selected updater")
++	}
++	if pkgNativeUpdater() != nil {
++		t.Fatal("isolated mode must not load the official native updater")
++	}
++}
++
++// The wired flow: check (background prepare), prepare waits until ready,
++// then the About page's Restart goes through ONE native confirmation,
++// checks the fixed candidate, calls install with it and quits only after
++// the updater accepted.
++func TestIsoUpdFlowCheckPrepareConfirmInstall(t *testing.T) {
++	e := newIsoTestEnv(t)
++	e.control(t, map[string]any{"delayMs": 200})
++	ctx := context.Background()
++
++	if !pkgUpdatesEnabled() {
++		t.Fatal("isolated updater must report updates enabled")
++	}
++	up, err := pkgCheck(ctx)
++	if err != nil || up == nil {
++		t.Fatalf("pkgCheck: %v %v", up, err)
++	}
++	if up.Version != "0.4.3080-onebot.1" || up.Notes != "OneBot notes" || up.iso == nil || up.iso.id != "cand-1" {
++		t.Fatalf("pkgCheck = %+v iso=%+v", up, up.iso)
++	}
++	if e.count(t, "check") != 1 {
++		t.Fatalf("check calls = %d", e.count(t, "check"))
++	}
++	if e.count(t, "install") != 0 {
++		t.Fatal("check must not install")
++	}
++
++	// aboutDownload: Install prepares and waits until ready.
++	aboutUpd = aboutUpdate{status: "downloading", version: up.Version, pending: up}
++	if err := up.Install(ctx, nil); err != nil {
++		t.Fatalf("Install: %v", err)
++	}
++	if up.iso.id != "cand-1" {
++		t.Fatalf("candidate id after prepare = %q", up.iso.id)
++	}
++	if e.count(t, "prepare") != 1 {
++		t.Fatalf("prepare=%d", e.count(t, "prepare"))
++	}
++	// A prepare that answers before ready makes Install poll status until
++	// the candidate is ready (here: far enough ahead that node's start-up
++	// cannot outrun it).
++	prepState, _ := json.Marshal(map[string]any{"state": "preparing", "id": "cand-1", "version": "0.4.3080-onebot.1",
++		"readyAt": time.Now().Add(1200 * time.Millisecond).UnixMilli(), "settle": "ready"})
++	if err := os.WriteFile(filepath.Join(e.dir, "state.json"), prepState, 0o644); err != nil {
++		t.Fatal(err)
++	}
++	statusBefore := e.count(t, "status")
++	up2 := &pkgUpdate{Version: "0.4.3080-onebot.1", iso: &isoCandidate{id: "cand-1"}}
++	if err := up2.Install(ctx, nil); err != nil {
++		t.Fatalf("Install (polling): %v", err)
++	}
++	if e.count(t, "status") <= statusBefore {
++		t.Fatalf("prepare did not poll status while preparing (status=%d)", e.count(t, "status"))
++	}
++	// prepare passed the fixed candidate id.
++	for _, c := range e.calls(t) {
++		if c[0] == "prepare" && c[1] != "cand-1" {
++			t.Fatalf("prepare arg = %q, want cand-1", c[1])
++		}
++	}
++	if e.count(t, "install") != 0 || e.quits.Load() != 0 {
++		t.Fatalf("prepare must not install: install=%d quits=%d", e.count(t, "install"), e.quits.Load())
++	}
++	aboutUpd.status = "update-downloaded"
++
++	// Restart Now, native confirmation declined: no install, no quit, the
++	// Restart button comes back.
++	e.confirm.Store(false)
++	aboutUpd.restarting = true
++	pkgRelaunch()
++	e.waitFor(t, "decline handled", func() bool { return e.confirms.Load() == 1 && !aboutUpd.restarting })
++	if e.count(t, "install") != 0 || e.quits.Load() != 0 {
++		t.Fatalf("declined: install=%d quits=%d", e.count(t, "install"), e.quits.Load())
++	}
++	if aboutUpd.status != "update-downloaded" {
++		t.Fatalf("declined changed status: %q", aboutUpd.status)
++	}
++
++	// Confirmed: status is checked first (fixed candidate), then install
++	// with the candidate id; accepted -> the worker owns the close, so
++	// Alma does NOT quit from here and keeps watching status.
++	e.confirm.Store(true)
++	aboutUpd.restarting = true
++	pkgRelaunch()
++	e.waitFor(t, "install accepted", func() bool { return aboutUpd.restarting && strings.Contains(aboutUpd.detail, "Installing") })
++	if e.confirms.Load() != 2 {
++		t.Fatalf("native confirmations = %d, want 2 (one per attempt)", e.confirms.Load())
++	}
++	if e.count(t, "install") != 1 {
++		t.Fatalf("install calls = %d", e.count(t, "install"))
++	}
++	var ops []string
++	for _, c := range e.calls(t) {
++		ops = append(ops, c[0]+" "+c[1])
++	}
++	if len(ops) < 3 || ops[len(ops)-2] != "status " || ops[len(ops)-1] != "install cand-1" {
++		t.Fatalf("calls = %v, want ... status, install cand-1", ops)
++	}
++	if e.quits.Load() != 0 {
++		t.Fatalf("Alma quit %d times after an accepted install; the worker closes it, not Go", e.quits.Load())
++	}
++	if aboutUpd.status != "update-downloaded" {
++		t.Fatalf("status after acceptance = %q", aboutUpd.status)
++	}
++	// It keeps polling status while the worker runs its prechecks.
++	before := e.count(t, "status")
++	e.waitFor(t, "status polling while installing", func() bool { return e.count(t, "status") > before })
++	if e.quits.Load() != 0 {
++		t.Fatalf("Alma quit while the worker is still installing")
++	}
++}
++
++// Busy or failed: the app does not quit and the failure shows on the About
++// page with Restart available again.
++func TestIsoUpdBusyOrFailedKeepsRunningVersion(t *testing.T) {
++	for _, tc := range []struct {
++		name    string
++		control map[string]any
++		wantMsg string
++	}{
++		{"blocked", map[string]any{"blockInstall": true, "delayMs": 1}, "another operation is running"},
++		{"failed", map[string]any{"failInstall": true, "delayMs": 1}, "install refused by control"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			e := newIsoTestEnv(t)
++			e.control(t, tc.control)
++			up, err := pkgCheck(context.Background())
++			if err != nil || up == nil {
++				t.Fatalf("pkgCheck: %v %v", up, err)
++			}
++			aboutUpd = aboutUpdate{status: "update-downloaded", version: up.Version, pending: up}
++			if err := up.Install(context.Background(), nil); err != nil {
++				t.Fatalf("Install: %v", err)
++			}
++			aboutUpd.status = "update-downloaded"
++			aboutUpd.restarting = true
++			pkgRelaunch()
++			e.waitFor(t, "failure shown", func() bool { return !aboutUpd.restarting && aboutUpd.status == "error" })
++			if e.quits.Load() != 0 {
++				t.Fatalf("quit after %s: %d", tc.name, e.quits.Load())
++			}
++			if !strings.Contains(aboutUpd.detail, tc.wantMsg) || aboutUpd.downloadErr != aboutUpd.detail {
++				t.Fatalf("detail=%q downloadErr=%q, want %q", aboutUpd.detail, aboutUpd.downloadErr, tc.wantMsg)
++			}
++			if aboutUpd.pending != up {
++				t.Fatal("the candidate must stay for Retry")
++			}
++		})
++	}
++}
++
++// A candidate that is still preparing (busy) is never installed: no quit.
++func TestIsoUpdBusyPreparingDoesNotQuit(t *testing.T) {
++	e := newIsoTestEnv(t)
++	e.control(t, map[string]any{"delayMs": 60000})
++	up, err := pkgCheck(context.Background())
++	if err != nil || up == nil {
++		t.Fatalf("pkgCheck: %v %v", up, err)
++	}
++	aboutUpd = aboutUpdate{status: "update-downloaded", version: up.Version, pending: up}
++	aboutUpd.restarting = true
++	pkgRelaunch()
++	e.waitFor(t, "busy reported", func() bool { return !aboutUpd.restarting && aboutUpd.status == "error" })
++	if !strings.Contains(aboutUpd.detail, "busy (preparing)") {
++		t.Fatalf("detail = %q", aboutUpd.detail)
++	}
++	if e.count(t, "install") != 0 || e.quits.Load() != 0 {
++		t.Fatalf("install=%d quits=%d", e.count(t, "install"), e.quits.Load())
++	}
++}
++
++// The phone's install request goes through the same single native
++// confirmation in isolated mode; the confirmation it gets is carried to
++// the install so it is not asked twice.
++func TestIsoUpdK2HostInstallSingleNativeConfirm(t *testing.T) {
++	e := newIsoTestEnv(t)
++	e.control(t, map[string]any{"delayMs": 1})
++	prevConfirm, prevRelaunch := k2UpdConfirm, k2UpdRelaunch
++	t.Cleanup(func() { k2UpdConfirm, k2UpdRelaunch = prevConfirm, prevRelaunch })
++
++	var k2Asked atomic.Int32
++	var k2Answer atomic.Bool
++	k2UpdConfirm = func(_ *App, source string) bool {
++		if source != "phone" {
++			t.Errorf("confirm source = %q, want phone", source)
++		}
++		k2Asked.Add(1)
++		return k2Answer.Load()
++	}
++
++	up, err := pkgCheck(context.Background())
++	if err != nil || up == nil {
++		t.Fatalf("pkgCheck: %v %v", up, err)
++	}
++	if err := up.Install(context.Background(), nil); err != nil {
++		t.Fatalf("Install: %v", err)
++	}
++	aboutUpd = aboutUpdate{status: "update-downloaded", version: up.Version, pending: up}
++
++	a := e.app
++	h := a.k2Upd()
++	if err := a.k2UpdServe(h); err != nil {
++		t.Fatal(err)
++	}
++	install := func() string {
++		t.Helper()
++		// The handler asks the UI goroutine (k2UpdOnUI), so the request runs
++		// beside the test's draining of it.
++		ch := make(chan string, 1)
++		go func() {
++			req, _ := http.NewRequest(http.MethodPost, h.url+"/install", nil)
++			req.Header.Set("X-Alma-Update-Token", h.token)
++			req.Header.Set(k2UpdSourceHeader, "phone")
++			resp, err := http.DefaultClient.Do(req)
++			if err != nil {
++				ch <- "error: " + err.Error()
++				return
++			}
++			defer resp.Body.Close()
++			var out map[string]any
++			_ = json.NewDecoder(resp.Body).Decode(&out)
++			s, _ := out["status"].(string)
++			ch <- s
++		}()
++		endAt := time.Now().Add(10 * time.Second)
++		for {
++			e.drain()
++			select {
++			case s := <-ch:
++				return s
++			default:
++			}
++			if time.Now().After(endAt) {
++				t.Fatal("timed out waiting for the install request")
++			}
++			time.Sleep(10 * time.Millisecond)
++		}
++	}
++
++	// Declined: nothing installs, nothing quits.
++	k2Answer.Store(false)
++	if got := install(); got != "declined" {
++		t.Fatalf("phone declined = %q", got)
++	}
++	if k2Asked.Load() != 1 || e.count(t, "install") != 0 || e.quits.Load() != 0 {
++		t.Fatalf("declined: asked=%d install=%d quits=%d", k2Asked.Load(), e.count(t, "install"), e.quits.Load())
++	}
++
++	// Confirmed: the native dialog (k2UpdAsk) was the one confirmation;
++	// pkgRelaunch's isoConfirm is not asked again; install runs once.
++	// Accepted means the worker owns the close: Alma does not quit here.
++	k2Answer.Store(true)
++	if got := install(); got != "installing" {
++		t.Fatalf("phone confirmed = %q", got)
++	}
++	e.waitFor(t, "install accepted", func() bool { return aboutUpd.restarting && strings.Contains(aboutUpd.detail, "Installing") })
++	if k2Asked.Load() != 2 {
++		t.Fatalf("k2 confirm asked = %d", k2Asked.Load())
++	}
++	if e.confirms.Load() != 0 {
++		t.Fatalf("isoConfirm asked %d times after k2UpdAsk already confirmed", e.confirms.Load())
++	}
++	if e.count(t, "install") != 1 {
++		t.Fatalf("install calls = %d", e.count(t, "install"))
++	}
++	if e.quits.Load() != 0 {
++		t.Fatalf("k2 install quit Alma %d times; the worker closes it", e.quits.Load())
++	}
++}
++
++// Nothing installs without the user: no automatic restart and no
++// install-on-quit in isolated mode.
++func TestIsoUpdNoAutomaticInstall(t *testing.T) {
++	e := newIsoTestEnv(t)
++	a := e.app
++	a.settingsTree = map[string]any{"general": map[string]any{"autoRestartUpdates": true}}
++	if a.updOnBgDownloaded() {
++		t.Fatal("isolated mode must not arm an automatic restart")
++	}
++	prevIdle, prevCron, prevApp := updIdleTime, updCronJobs, updAppIdle
++	prevRelaunch := updRelaunch
++	t.Cleanup(func() {
++		updIdleTime, updCronJobs, updAppIdle, updRelaunch = prevIdle, prevCron, prevApp, prevRelaunch
++	})
++	var relaunched atomic.Int32
++	updRelaunch = func() { relaunched.Add(1) }
++	updIdleTime = func() (time.Duration, bool) { return time.Hour, true }
++	updAppIdle = func() time.Duration { return time.Hour }
++
++	up, err := pkgCheck(context.Background())
++	if err != nil || up == nil {
++		t.Fatalf("pkgCheck: %v %v", up, err)
++	}
++	if err := up.Install(context.Background(), nil); err != nil {
++		t.Fatalf("Install: %v", err)
++	}
++	aboutUpd = aboutUpdate{status: "update-downloaded", version: up.Version, pending: up}
++	st := a.cvApp()
++	now := time.Now()
++	st.updSince, st.updLastTry, st.updArmed = now.Add(-time.Hour), now, true
++	a.updTick(now)
++	e.drain()
++	time.Sleep(50 * time.Millisecond)
++	e.drain()
++	if relaunched.Load() != 0 || e.count(t, "install") != 0 || e.quits.Load() != 0 {
++		t.Fatalf("auto restart in isolated mode: relaunch=%d install=%d quits=%d", relaunched.Load(), e.count(t, "install"), e.quits.Load())
++	}
++}
++
++// The protocol's answer must be exactly one line of JSON with a known state.
++func TestIsoUpdProtocolOutputRules(t *testing.T) {
++	if _, err := isoParseOutput("check", []byte("{\"ok\":true,\"state\":\"idle\"}\n")); err != nil {
++		t.Fatalf("single line: %v", err)
++	}
++	if _, err := isoParseOutput("check", []byte("{\"ok\":true,\"state\":\"idle\"}\n{\"ok\":true,\"state\":\"idle\"}\n")); err == nil {
++		t.Fatal("two lines must fail")
++	}
++	if _, err := isoParseOutput("check", []byte("not json\n")); err == nil {
++		t.Fatal("bad JSON must fail")
++	}
++	if _, err := isoParseOutput("check", []byte("{\"ok\":true,\"state\":\"weird\"}\n")); err == nil {
++		t.Fatal("unknown state must fail")
++	}
++
++	e := newIsoTestEnv(t)
++	e.control(t, map[string]any{"twoLines": true})
++	if _, err := pkgCheck(context.Background()); err == nil || !strings.Contains(err.Error(), "one line of JSON") {
++		t.Fatalf("two-line output: %v", err)
++	}
++	e.control(t, map[string]any{"badOutput": true})
++	if _, err := pkgCheck(context.Background()); err == nil {
++		t.Fatal("bad JSON output must fail the check")
++	}
++}
++
++// The child process is hidden (no console window) on Windows.
++func TestIsoUpdChildIsHidden(t *testing.T) {
++	e := newIsoTestEnv(t)
++	cmd, cancel, err := isoNewCmd(e.dir, "status", "")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer cancel()
++	isoCheckHidden(t, cmd)
++	want := filepath.Join(e.dir, "native.mjs")
++	if len(cmd.Args) < 3 || cmd.Args[0] != isoNodePath() || cmd.Args[1] != want || cmd.Args[2] != "status" {
++		t.Fatalf("argv = %v, want [node native.mjs status]", cmd.Args)
++	}
++	if cmd.Dir != e.dir {
++		t.Fatalf("dir = %q, want %q", cmd.Dir, e.dir)
++	}
++}
++
++// pkgCheck maps the protocol's states: idle is up to date, ready and
++// preparing are an update with the fixed candidate, blocked/failed are
++// errors that keep the official updater out of the picture.
++func TestIsoUpdCheckStateMapping(t *testing.T) {
++	e := newIsoTestEnv(t)
++	writeState := func(v map[string]any) {
++		t.Helper()
++		b, _ := json.Marshal(v)
++		if err := os.WriteFile(filepath.Join(e.dir, "state.json"), b, 0o644); err != nil {
++			t.Fatal(err)
++		}
++	}
++	ctx := context.Background()
++
++	e.control(t, map[string]any{"noUpdate": true})
++	if up, err := pkgCheck(ctx); err != nil || up != nil {
++		t.Fatalf("idle: %v %v", up, err)
++	}
++	e.control(t, map[string]any{})
++
++	// ok:false answers with blocked / failed are check errors, not an update.
++	e.control(t, map[string]any{"force": map[string]any{"ok": false, "state": "blocked", "message": "lock held"}})
++	if _, err := pkgCheck(ctx); err == nil || !strings.Contains(err.Error(), "lock held") {
++		t.Fatalf("blocked: %v", err)
++	}
++	e.control(t, map[string]any{"force": map[string]any{"ok": false, "state": "failed", "message": "build broke"}})
++	if _, err := pkgCheck(ctx); err == nil || !strings.Contains(err.Error(), "build broke") {
++		t.Fatalf("failed: %v", err)
++	}
++	e.control(t, map[string]any{"force": map[string]any{"ok": true, "state": "installing", "id": "cand-9", "message": "installing now"}})
++	if _, err := pkgCheck(ctx); err == nil || !strings.Contains(err.Error(), "already being installed") {
++		t.Fatalf("installing: %v", err)
++	}
++	e.control(t, map[string]any{})
++	writeState(map[string]any{"state": "ready", "id": "cand-9", "version": "0.4.3090-onebot.1", "notes": "n"})
++	up, err := pkgCheck(ctx)
++	if err != nil || up == nil || up.Version != "0.4.3090-onebot.1" || up.iso.id != "cand-9" || up.Notes != "n" {
++		t.Fatalf("ready: %+v %v", up, err)
++	}
++}
++
++// The fixed candidate: a candidate id that changes between check and
++// prepare (or between prepare and install) is refused, nothing is staged
++// or installed.
++func TestIsoUpdFixedCandidateChecked(t *testing.T) {
++	e := newIsoTestEnv(t)
++	e.control(t, map[string]any{"delayMs": 1})
++	ctx := context.Background()
++
++	up, err := pkgCheck(ctx)
++	if err != nil || up == nil || up.iso.id != "cand-1" {
++		t.Fatalf("pkgCheck: %+v %v", up, err)
++	}
++	// Someone swapped the ready candidate under us.
++	b, _ := json.Marshal(map[string]any{"state": "ready", "id": "cand-2", "version": up.Version})
++	if err := os.WriteFile(filepath.Join(e.dir, "state.json"), b, 0o644); err != nil {
++		t.Fatal(err)
++	}
++	if err := up.Install(ctx, nil); err == nil || !strings.Contains(err.Error(), "candidate changed") {
++		t.Fatalf("prepare with swapped candidate: %v", err)
++	}
++
++	// Same at install time: status says another id -> no install, no quit.
++	e2 := newIsoTestEnv(t)
++	e2.control(t, map[string]any{"delayMs": 1})
++	up2, err := pkgCheck(ctx)
++	if err != nil || up2 == nil {
++		t.Fatalf("pkgCheck: %v %v", up2, err)
++	}
++	if err := up2.Install(ctx, nil); err != nil {
++		t.Fatalf("Install: %v", err)
++	}
++	aboutUpd = aboutUpdate{status: "update-downloaded", version: up2.Version, pending: up2}
++	b, _ = json.Marshal(map[string]any{"state": "ready", "id": "cand-3", "version": up2.Version})
++	if err := os.WriteFile(filepath.Join(e2.dir, "state.json"), b, 0o644); err != nil {
++		t.Fatal(err)
++	}
++	aboutUpd.restarting = true
++	pkgRelaunch()
++	e2.waitFor(t, "mismatch reported", func() bool { return !aboutUpd.restarting && aboutUpd.status == "error" })
++	if !strings.Contains(aboutUpd.detail, "candidate changed") {
++		t.Fatalf("detail = %q", aboutUpd.detail)
++	}
++	if e2.count(t, "install") != 0 || e2.quits.Load() != 0 {
++		t.Fatalf("install=%d quits=%d", e2.count(t, "install"), e2.quits.Load())
++	}
++}
++
++// The real native.mjs check only triggers the background preparation and
++// answers preparing with no id or version at once — an up-to-date build
++// included. pkgCheck waits for it to settle, so up to date is not shown
++// as an update with an empty version, and a ready candidate carries its
++// version.
++func TestIsoUpdCheckTriggerOnlySettles(t *testing.T) {
++	// Up to date: check answers preparing (no candidate), status settles
++	// on idle -> nil, nil (update-not-available), never an update.
++	e := newIsoTestEnv(t)
++	e.control(t, map[string]any{"triggerOnly": true, "settle": "idle", "delayMs": 60})
++	up, err := pkgCheck(context.Background())
++	if err != nil || up != nil {
++		t.Fatalf("up to date: up=%+v err=%v, want nil, nil", up, err)
++	}
++	if e.count(t, "check") != 1 || e.count(t, "status") == 0 || e.count(t, "install") != 0 {
++		t.Fatalf("check=%d status=%d install=%d", e.count(t, "check"), e.count(t, "status"), e.count(t, "install"))
++	}
++
++	// New version: check answers preparing (no candidate), status settles
++	// on ready -> the update with its version and fixed id.
++	e2 := newIsoTestEnv(t)
++	e2.control(t, map[string]any{"triggerOnly": true, "settle": "ready", "delayMs": 60})
++	up, err = pkgCheck(context.Background())
++	if err != nil || up == nil {
++		t.Fatalf("new version: up=%+v err=%v", up, err)
++	}
++	if up.Version != "0.4.3080-onebot.1" || up.iso == nil || up.iso.id != "cand-1" || up.iso.version != "0.4.3080-onebot.1" {
++		t.Fatalf("new version: up=%+v iso=%+v", up, up.iso)
++	}
++	if e2.count(t, "install") != 0 {
++		t.Fatal("check must not install")
++	}
++}
++
++// The version prepare learns is backfilled onto the update (pkgUpdate and
++// aboutUpd) so the About page and the restart dialog show it after a
++// prepare that was started before any version was known.
++func TestIsoUpdPrepareBackfillsVersion(t *testing.T) {
++	e := newIsoTestEnv(t)
++	// A candidate the check knew by id only: no version yet.
++	state, _ := json.Marshal(map[string]any{"state": "ready", "id": "cand-1", "version": "0.4.3080-onebot.1", "notes": "candidate-ready"})
++	if err := os.WriteFile(filepath.Join(e.dir, "state.json"), state, 0o644); err != nil {
++		t.Fatal(err)
++	}
++	up := &pkgUpdate{iso: &isoCandidate{id: "cand-1"}}
++	if err := up.Install(context.Background(), nil); err != nil {
++		t.Fatalf("Install: %v", err)
++	}
++	if up.Version != "0.4.3080-onebot.1" || up.iso.version != "0.4.3080-onebot.1" {
++		t.Fatalf("pkgUpdate version not backfilled: Version=%q iso.version=%q", up.Version, up.iso.version)
++	}
++
++	// Through aboutDownload: the re-check fails, so the offer in hand (no
++	// version) is installed; the About page's version is backfilled.
++	up2 := &pkgUpdate{iso: &isoCandidate{id: "cand-1"}}
++	aboutUpd = aboutUpdate{status: "update-available", version: "", pending: up2}
++	e.control(t, map[string]any{"checkFail": true})
++	e.app.aboutDownload()
++	e.waitFor(t, "update downloaded", func() bool { return aboutUpd.status == "update-downloaded" })
++	if aboutUpd.version != "0.4.3080-onebot.1" {
++		t.Fatalf("aboutUpd.version = %q, want 0.4.3080-onebot.1", aboutUpd.version)
++	}
++	if aboutUpd.pending == nil || aboutUpd.pending.Version != "0.4.3080-onebot.1" {
++		t.Fatalf("pending = %+v", aboutUpd.pending)
++	}
++}
++
++// Optional: with ALMA_ISO_REAL_DIR pointing at an isolated dir holding the
++// real native.mjs + native/ (and a pipeline mock that reports up to date),
++// pkgCheck settles the check's immediate "preparing" answer to up to date
++// instead of reporting an update with an empty version.
++func TestIsoUpdRealNativeUpToDate(t *testing.T) {
++	dir := os.Getenv("ALMA_ISO_REAL_DIR")
++	if dir == "" {
++		t.Skip("ALMA_ISO_REAL_DIR not set")
++	}
++	t.Setenv(isoUpdEnv, dir)
++	isoResetForTests()
++	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
++	defer cancel()
++	up, err := pkgCheck(ctx)
++	if err != nil {
++		t.Fatalf("pkgCheck: %v", err)
++	}
++	if up != nil {
++		t.Fatalf("up-to-date instance reported as an update: Version=%q notes=%q", up.Version, up.Notes)
++	}
++	up, err = pkgCheck(ctx)
++	if err != nil || up != nil {
++		t.Fatalf("second pkgCheck: up=%+v err=%v, want nil, nil", up, err)
++	}
++}
++
++// After the updater accepts the install, Go must NOT quit Alma: the
++// worker checks active threads (running tasks abort the install and the
++// candidate stays ready for a retry) and closes Alma itself (WM_CLOSE).
++// The About page stays on "Restarting…" while the worker runs, and
++// resets when the worker aborts (candidate stays ready, Restart comes
++// back), fails, or the wait times out.
++func TestIsoUpdAcceptedWaitsForWorkerSettlement(t *testing.T) {
++	writeState := func(t *testing.T, e *isoTestEnv, v map[string]any) {
++		t.Helper()
++		b, _ := json.Marshal(v)
++		if err := os.WriteFile(filepath.Join(e.dir, "state.json"), b, 0o644); err != nil {
++			t.Fatal(err)
++		}
++	}
++	accept := func(t *testing.T, e *isoTestEnv) {
++		t.Helper()
++		up, err := pkgCheck(context.Background())
++		if err != nil || up == nil {
++			t.Fatalf("pkgCheck: %v %v", up, err)
++		}
++		if err := up.Install(context.Background(), nil); err != nil {
++			t.Fatalf("Install: %v", err)
++		}
++		aboutUpd = aboutUpdate{status: "update-downloaded", version: up.Version, pending: up}
++		aboutUpd.restarting = true
++		pkgRelaunch()
++		e.waitFor(t, "install accepted", func() bool {
++			return aboutUpd.restarting && strings.Contains(aboutUpd.detail, "Installing")
++		})
++	}
++
++	t.Run("accepted-does-not-quit", func(t *testing.T) {
++		e := newIsoTestEnv(t)
++		e.control(t, map[string]any{"delayMs": 1})
++		accept(t, e)
++		// Let several status polls run: still installing, still running.
++		before := e.count(t, "status")
++		e.waitFor(t, "status polls", func() bool { return e.count(t, "status") >= before+3 })
++		if e.quits.Load() != 0 {
++			t.Fatalf("Alma quit %d times after acceptance; only the worker closes Alma", e.quits.Load())
++		}
++		if !aboutUpd.restarting || aboutUpd.status != "update-downloaded" {
++			t.Fatalf("after acceptance: restarting=%v status=%q", aboutUpd.restarting, aboutUpd.status)
++		}
++		if e.count(t, "install") != 1 {
++			t.Fatalf("install calls = %d", e.count(t, "install"))
++		}
++	})
++
++	t.Run("aborted-resets-and-allows-retry", func(t *testing.T) {
++		e := newIsoTestEnv(t)
++		e.control(t, map[string]any{"delayMs": 1})
++		accept(t, e)
++		writeState(t, e, map[string]any{"state": "ready", "id": "cand-1", "version": "0.4.3080-onebot.1",
++			"message": "换装中止（ACTIVE_THREADS）：有任务在跑；候选仍就绪"})
++		e.waitFor(t, "aborted reset", func() bool {
++			return !aboutUpd.restarting && aboutUpd.status == "update-downloaded" && strings.Contains(aboutUpd.detail, "ACTIVE_THREADS")
++		})
++		if e.quits.Load() != 0 {
++			t.Fatalf("quits = %d", e.quits.Load())
++		}
++		if aboutUpd.downloadErr != "" {
++			t.Fatalf("aborted must not show an error notice: %q", aboutUpd.downloadErr)
++		}
++		if aboutUpd.pending == nil || aboutUpd.pending.iso == nil || aboutUpd.pending.iso.id != "cand-1" {
++			t.Fatal("aborted: the candidate must stay ready for another try")
++		}
++		// The released flag lets the user try again with one confirmation.
++		aboutUpd.restarting = true
++		pkgRelaunch()
++		e.waitFor(t, "second install accepted", func() bool { return e.count(t, "install") == 2 && aboutUpd.restarting })
++		if e.quits.Load() != 0 {
++			t.Fatalf("quits = %d", e.quits.Load())
++		}
++	})
++
++	t.Run("failed-resets-to-error", func(t *testing.T) {
++		e := newIsoTestEnv(t)
++		e.control(t, map[string]any{"delayMs": 1})
++		accept(t, e)
++		writeState(t, e, map[string]any{"state": "failed", "message": "换装失败，已自动回滚（rolled_back）"})
++		e.waitFor(t, "failed reset", func() bool {
++			return !aboutUpd.restarting && aboutUpd.status == "error" && strings.Contains(aboutUpd.detail, "rolled_back")
++		})
++		if e.quits.Load() != 0 {
++			t.Fatalf("quits = %d", e.quits.Load())
++		}
++		if !strings.Contains(aboutUpd.downloadErr, "rolled_back") {
++			t.Fatalf("downloadErr = %q", aboutUpd.downloadErr)
++		}
++	})
++
++	t.Run("timeout-resets-ui", func(t *testing.T) {
++		e := newIsoTestEnv(t)
++		e.control(t, map[string]any{"delayMs": 1})
++		isoInstallWait = 150 * time.Millisecond
++		accept(t, e)
++		e.waitFor(t, "timeout reset", func() bool {
++			return !aboutUpd.restarting && aboutUpd.status == "error" && strings.Contains(aboutUpd.detail, "did not finish in time")
++		})
++		if e.quits.Load() != 0 {
++			t.Fatalf("quits = %d", e.quits.Load())
++		}
++		if isoInstalling.Load() {
++			t.Fatal("isoInstalling not released after the timeout reset")
++		}
++	})
++}
++
++// The confirmation and the installing detail say what the worker really
++// does: it closes Alma itself, and running tasks cancel this install
++// (the candidate stays ready to retry once Alma is idle) — it does not
++// wait for the tasks.
++func TestIsoUpdCopySaysRunningTasksCancelInstall(t *testing.T) {
++	prev := aboutUpd
++	t.Cleanup(func() { aboutUpd = prev })
++
++	msg, detail := isoConfirmCopy("")
++	if msg != "Install the prepared update?" {
++		t.Fatalf("confirm message = %q", msg)
++	}
++	if !strings.Contains(detail, "closes Alma itself") || !strings.Contains(detail, "cancelled") || !strings.Contains(detail, "try again once Alma is idle") {
++		t.Fatalf("confirm detail = %q", detail)
++	}
++	if strings.Contains(detail, "wait") {
++		t.Fatalf("confirm detail must not promise waiting for tasks: %q", detail)
++	}
++	_, k2 := isoConfirmCopy("phone")
++	if !strings.HasPrefix(k2, "Requested by phone. ") || !strings.Contains(k2, "cancelled") {
++		t.Fatalf("k2 confirm detail = %q", k2)
++	}
++	isoInstallAcceptedUI()
++	if !strings.Contains(aboutUpd.detail, "cancelled") || !strings.Contains(aboutUpd.detail, "try again once Alma is idle") {
++		t.Fatalf("installing detail = %q", aboutUpd.detail)
++	}
++	if strings.Contains(aboutUpd.detail, "once running tasks finish") {
++		t.Fatalf("installing detail still promises waiting: %q", aboutUpd.detail)
++	}
++}
+diff --git a/desktop-native/internal/app/pkgupd_isolated_windows_test.go b/desktop-native/internal/app/pkgupd_isolated_windows_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..7565c31498956032f29f33a877100f69f266052c
+--- /dev/null
++++ b/desktop-native/internal/app/pkgupd_isolated_windows_test.go
+@@ -0,0 +1,18 @@
++//go:build windows
++
++package app
++
++import (
++	"os/exec"
++	"testing"
++)
++
++// isoCheckHidden asserts the Windows child carries CREATE_NO_WINDOW and
++// HideWindow: no console window flashes for the helper Node.
++func isoCheckHidden(t *testing.T, cmd *exec.Cmd) {
++	t.Helper()
++	const createNoWindow = 0x08000000
++	if a := cmd.SysProcAttr; a == nil || a.CreationFlags&createNoWindow == 0 || !a.HideWindow {
++		t.Fatalf("SysProcAttr = %+v, want CREATE_NO_WINDOW and HideWindow", a)
++	}
++}
+diff --git a/desktop-native/internal/app/pkgupd_updater.go b/desktop-native/internal/app/pkgupd_updater.go
+index e97790f1affcfb0a0dac71c8473599c064aa9800..2604955ae0e20c2aaf22db7c22c5c359827c8e24 100644
+--- a/desktop-native/internal/app/pkgupd_updater.go
++++ b/desktop-native/internal/app/pkgupd_updater.go
+@@ -25,6 +25,7 @@ type pkgUpdate struct {
+ 
+ 	native *nupdate.Update
+ 	mg     *mygo.Update
++	iso    *isoCandidate // isolated OneBot updater (pkgupd_isolated.go)
+ 
+ 	k2Install func(context.Context, func(done, total int64)) error // k2_update_host_test.go's stand-in
+ }
+@@ -34,6 +35,18 @@ func (p *pkgUpdate) Install(ctx context.Context, progress func(done, total int64
+ 	switch {
+ 	case p.k2Install != nil:
+ 		return p.k2Install(ctx, progress)
++	case p.iso != nil:
++		// Isolated OneBot updater: prepare waits until ready and fills the
++		// candidate's id and version. No ge1WatchQuit here: an isolated
++		// install never runs on quit, only after the user's confirmed
++		// install (pkgupd_isolated.go).
++		if err := isoPrepare(ctx, p.iso, progress); err != nil {
++			return err
++		}
++		if p.iso.version != "" {
++			p.Version = p.iso.version // backfill: the check may not have known it yet
++		}
++		return nil
+ 	case p.native != nil:
+ 		if err := p.native.Install(ctx, progress); err != nil {
+ 			return err
+@@ -52,6 +65,12 @@ var (
+ )
+ 
+ func pkgNativeUpdater() *nupdate.Updater {
++	if isoUpdConfigured() {
++		// Isolated OneBot build: the official native updater is never
++		// loaded, so its quit hooks and helper can never overwrite this
++		// install.
++		return nil
++	}
+ 	pkgOnce.Do(func() {
+ 		res, err := mygo.App.Path(mygo.PathResources)
+ 		if err != nil {
+@@ -76,6 +95,12 @@ func pkgNativeUpdater() *nupdate.Updater {
+ 
+ // pkgUpdatesEnabled is mygo.Updater.Enabled for whichever updater runs.
+ func pkgUpdatesEnabled() bool {
++	if isoUpdConfigured() {
++		// Isolated OneBot build: the protocol is the only updater. Its
++		// config is validated when it is called (pkgCheck), and a bad one
++		// fails there instead of falling back to the official updater.
++		return true
++	}
+ 	if u := pkgNativeUpdater(); u != nil {
+ 		return u.Config.Enabled()
+ 	}
+@@ -85,6 +110,21 @@ func pkgUpdatesEnabled() bool {
+ // pkgCheck is mygo.Updater.Check for whichever updater runs: nil, nil when
+ // up to date, mygo.ErrUpdatesDisabled when this build cannot update.
+ func pkgCheck(ctx context.Context) (*pkgUpdate, error) {
++	if isoUpdConfigured() {
++		// Never falls through to the official updater.
++		up, err := isoCheck(ctx)
++		if err != nil || up == nil || up.iso == nil {
++			return up, err
++		}
++		if up.iso.id == "" && up.Version == "" {
++			// native.mjs check only started the background preparation
++			// (an up-to-date build included) and answered preparing with
++			// no candidate yet: wait for it to settle, so up to date is
++			// not shown as an update with an empty version.
++			return isoAwaitCandidate(ctx)
++		}
++		return up, nil
++	}
+ 	if u := pkgNativeUpdater(); u != nil {
+ 		if !u.Config.Enabled() {
+ 			return nil, mygo.ErrUpdatesDisabled
+@@ -110,6 +150,12 @@ func pkgCheck(ctx context.Context) (*pkgUpdate, error) {
+ // the app quits rather than calling mygo.App.Relaunch, which would open
+ // the old bundle again first.
+ func pkgRelaunch() {
++	if isoUpdConfigured() {
++		// Isolated OneBot build: one native confirmation, native.mjs
++		// install, quit only once the updater accepted it.
++		isoInstallAndQuit()
++		return
++	}
+ 	lcNoteQuit("update-install", nil) // quitAndInstall
+ 	a2AnnounceSilentInstall()         // a2_update.go: Windows toast, 400ms
+ 	if u := pkgNativeUpdater(); u != nil && u.Staged() {
+diff --git a/desktop-native/internal/app/settings_about.go b/desktop-native/internal/app/settings_about.go
+index 22931ceff285d44127c555725c6c8d3a79e56dbe..a13b7dfd9c092bf8a8c9bda9c45c4136b8981eaf 100644
+--- a/desktop-native/internal/app/settings_about.go
++++ b/desktop-native/internal/app/settings_about.go
+@@ -442,7 +442,7 @@ func (a *App) aboutButtons(c *ui.Context, p *theme.Palette, st *aboutPage, u *ab
+ 	if st.checking {
+ 		label = T("settings.about.checking", "Checking…")
+ 	}
+-	if sButton(c.Key("check"), p, v, label, !supported || st.checking || u.downloading || u.next != nil).Clicked() {
++	if sButton(c.Key("check"), p, v, label, !supported || st.checking || u.downloading || u.next != nil || u.restarting).Clicked() {
+ 		a.aboutCheck(st)
+ 	}
+ }
+@@ -454,6 +454,11 @@ func (a *App) aboutCheck(st *aboutPage) {
+ 	if u.next != nil {
+ 		return // upd_latest.go: a newer one is downloading already
+ 	}
++	if u.restarting {
++		// An install is under way (in isolated mode the updater's worker
++		// closes Alma itself): a check now would only report "installing".
++		return
++	}
+ 	// A staged update stays staged through the check (upd_latest.go): the
+ 	// Restart button doesn't go away, and something newer downloads over
+ 	// it.
+@@ -528,6 +533,11 @@ func (a *App) aboutDownload() {
+ 				return
+ 			}
+ 			u.status, u.detail = "update-downloaded", ""
++			if up != nil && up.Version != "" {
++				// The isolated updater may learn the version only once the
++				// candidate is prepared (pkgupd_isolated.go).
++				u.version = up.Version
++			}
+ 			if a.a2Downloaded(true) { // a2_update.go: notify; the dialog only on a shown page
+ 				pageState[aboutPage](&a.sw, "about").restartOpen = true
+ 			}
+@@ -539,6 +549,21 @@ func (a *App) aboutDownload() {
+ // downloaded update: bg-black/50 overlay fading 150ms, the content (max-w-lg,
+ // p-6, gap-4) fading and zooming from 95% over 200ms.
+ func (a *App) aboutRestartDialog(c *ui.Context, p *theme.Palette, st *aboutPage, u *aboutUpdate) {
++	if isoUpdConfigured() {
++		// Isolated OneBot build: the confirmation is the ONE native dialog
++		// pkgRelaunch shows before native.mjs install (pkgupd_isolated.go),
++		// so the in-app alert is not stacked on top of it: Restart Now (or
++		// the dialog a finished download opens) goes straight there.
++		if st.restartOpen && !u.restarting {
++			st.restartOpen = false
++			st.restartPres = presence{}
++			u.restarting = true
++			if mygo.App.IsReady() {
++				a.updRestartUser() // upd_restore.go + upd_latest.go
++			}
++		}
++		return
++	}
+ 	aboutRestartConfirm(c, p, "about-restart", &st.restartOpen, &st.restartPres, func() {
+ 		u.restarting = true
+ 		if mygo.App.IsReady() {
+diff --git a/desktop-native/internal/app/upd_schedule.go b/desktop-native/internal/app/upd_schedule.go
+index 8b680731897a865612b3189096ef0791d7a2f8f0..24619c39e078fd0470ad6e5b874166b0380c6cac 100644
+--- a/desktop-native/internal/app/upd_schedule.go
++++ b/desktop-native/internal/app/upd_schedule.go
+@@ -400,6 +400,9 @@ func (a *App) updTick(now time.Time) {
+ // is staged: true when an automatic restart now waits for it, so no
+ // "restart to finish" notice is needed.
+ func (a *App) updOnBgDownloaded() bool {
++	if isoUpdConfigured() {
++		return false // isolated OneBot build: no automatic restart
++	}
+ 	pr := a.updPrefs()
+ 	if !pr.autoRestart || pr.schedule == updSchedManual {
+ 		return false
+@@ -430,6 +433,9 @@ func (a *App) updBusyNow() updBusy {
+ func (a *App) updMaybeRestart() {
+ 	st := a.cvApp()
+ 	u := &aboutUpd
++	if isoUpdConfigured() {
++		return // isolated OneBot build: installs only after the user's confirmation
++	}
+ 	if u.status != "update-downloaded" || u.restarting || st.updAsking {
+ 		return
+ 	}

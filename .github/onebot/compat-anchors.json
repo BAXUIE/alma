@@ -1,0 +1,108 @@
+{
+  "schema": "alma-onebot-compat-anchors/1",
+  "note": "OneBot compatibility gate. The `symbols` are the static half and are checked by .github/onebot/release.mjs (subcommand verify-anchors); the `tests` are the behavioral half and are run by name in .github/workflows/onebot-release.yml. A missing symbol or a named test that does not report PASS blocks the build. Mirrors ONEBOT_COMPAT_GROUPS in alma-onebot-updater/pipeline/lib/onebotgate.mjs.",
+  "source": "alma-onebot-updater/pipeline/lib/onebotgate.mjs",
+  "groupCount": 3,
+  "testCount": 22,
+  "groups": {
+    "desktopReply": {
+      "title": "desktop reply (桌面回传)",
+      "symbols": [
+        {
+          "file": "server-go/internal/onebot/bridge.go",
+          "text": "func desktopSource(source string) bool"
+        },
+        {
+          "file": "server-go/internal/onebot/bridge.go",
+          "text": "func (b *bridge) desktopReply(threadID, assistantMessageID, source string, quiet bool)"
+        },
+        {
+          "file": "server-go/internal/onebot/bridge.go",
+          "text": "func (b *bridge) masterPrivateChat(db *sql.DB, threadID string) (string, bool)"
+        },
+        {
+          "file": "server-go/internal/onebot/bridge.go",
+          "text": "func (b *bridge) sendAnswer(threadID, chatID string, answer *jsonx.Object)"
+        },
+        {
+          "file": "server-go/internal/onebot/bridge.go",
+          "text": "func answerRow(db *sql.DB, threadID, id string) (*jsonx.Object, string)"
+        },
+        {
+          "file": "server-go/internal/onebot/bridge.go",
+          "text": "channelcontinue.IsAttached(db, threadID)"
+        }
+      ],
+      "tests": [
+        "TestDesktopTurnRepliesToMasterPrivateChat",
+        "TestDesktopTurnSkipsGroupThread",
+        "TestDesktopTurnSkipsNonMasterPrivateChat",
+        "TestDesktopTurnSkipsAttachedThread",
+        "TestDesktopTurnSkipsUnmappedThread",
+        "TestDesktopTurnIgnoresOtherSources",
+        "TestDesktopTurnSkipsQuietCompletion",
+        "TestDesktopTurnSkipsSilentReply",
+        "TestDesktopTurnDedupe",
+        "TestDesktopTurnSkipsSubagentMessage",
+        "TestDesktopTurnStoppedTurnNotDelivered",
+        "TestDesktopTurnSkipsObserveOnly"
+      ]
+    },
+    "groupSilent": {
+      "title": "group silent (群静默)",
+      "symbols": [
+        {
+          "file": "server-go/internal/onebot/bridge.go",
+          "text": "every group is silent"
+        },
+        {
+          "file": "server-go/internal/onebot/bridge.go",
+          "text": "group not in allowedChatIds"
+        },
+        {
+          "file": "server-go/internal/onebot/bridge.go",
+          "text": "func (b *bridge) isMaster(userID string) bool"
+        },
+        {
+          "file": "server-go/internal/onebot/bridge.go",
+          "text": "AllowedChatIDs"
+        }
+      ],
+      "tests": [
+        "TestGroupSilentByDefault",
+        "TestGroupAtMentionDoesNotTrigger",
+        "TestGroupKeywordTriggerNoTools",
+        "TestGroupCommandPrefix",
+        "TestPrivateOnlyMaster",
+        "TestNoMasterNoPrivate"
+      ]
+    },
+    "toolSend": {
+      "title": "tool send (工具已发)",
+      "symbols": [
+        {
+          "file": "server-go/internal/onebot/bridge.go",
+          "text": "func toolSentToChat(parts []any, chatID string) bool"
+        },
+        {
+          "file": "server-go/internal/onebot/bridge.go",
+          "text": "func mentionsChat(cmd, chatID string) bool"
+        },
+        {
+          "file": "server-go/internal/onebot/bridge.go",
+          "text": "func isSentStatus(text string) bool"
+        },
+        {
+          "file": "server-go/internal/onebot/bridge.go",
+          "text": "alma send"
+        }
+      ],
+      "tests": [
+        "TestDesktopTurnSkipsToolSentText",
+        "TestSilentAndCommands",
+        "TestChatSendAndCron",
+        "TestAnswerTextSkipsSubagentParts"
+      ]
+    }
+  }
+}

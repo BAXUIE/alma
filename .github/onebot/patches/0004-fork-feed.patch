@@ -1,0 +1,1468 @@
+diff --git a/desktop-native/cmd/almapack/main.go b/desktop-native/cmd/almapack/main.go
+index a9449f273..5374b8cf3 100644
+--- a/desktop-native/cmd/almapack/main.go
++++ b/desktop-native/cmd/almapack/main.go
+@@ -24,17 +24,23 @@ import (
+ )
+ 
+ type packer struct {
+-	wt       string // desktop-native module root
+-	repo     string // the Alma repo: bin/server.mjs, node_modules, resources
+-	goos     string
+-	goarch   string
+-	node     string // Node runtime to bundle
+-	version  string
+-	channel  string
+-	feedURL  string
+-	out      string
+-	identity string // macOS signing identity ("" = ad hoc)
+-	notes    string
++	wt      string // desktop-native module root
++	repo    string // the Alma repo: bin/server.mjs, node_modules, resources
++	goos    string
++	goarch  string
++	node    string // Node runtime to bundle
++	version string
++	channel string
++	feedURL string
++	// Which feed this build reads (nupdate/fork.go): "" or upstream is the
++	// official feed; fork reads only the fork's own, with its own product
++	// and its own signing key.
++	feedSource  string
++	feedProduct string
++	feedPubKey  string
++	out         string
++	identity    string // macOS signing identity ("" = ad hoc)
++	notes       string
+ 
+ 	rebuildServer bool
+ 	dmg           bool
+@@ -67,6 +73,9 @@ func run() error {
+ 	flag.StringVar(&p.version, "version", os.Getenv("ALMA_NATIVE_VERSION"), "app version (default: the repo's package.json)")
+ 	flag.StringVar(&p.channel, "channel", envOr("ALMA_UPDATE_CHANNEL", "latest"), "update channel: feeds are <channel>-mac.yml, <channel>.yml, <channel>-linux.yml")
+ 	flag.StringVar(&p.feedURL, "feed-url", envOr("ALMA_UPDATE_URL", "https://updates.alma.now/"), "base URL of feeds and artifacts")
++	flag.StringVar(&p.feedSource, "feed-source", envOr("ALMA_UPDATE_SOURCE", ""), "feed source this build reads: upstream (default, the official feed) or fork (only the fork's own feed; needs -feed-url, -feed-product and -feed-pubkey)")
++	flag.StringVar(&p.feedProduct, "feed-product", envOr("ALMA_UPDATE_PRODUCT", ""), "feed `product:` this build accepts (default: nupdate.Product, the official marker); a fork build needs one of its own")
++	flag.StringVar(&p.feedPubKey, "feed-pubkey", envOr("ALMA_UPDATE_PUBKEY", ""), "base64 Ed25519 public key every artifact of the feed is signed with (a fork build requires it)")
+ 	flag.StringVar(&p.out, "out", "", "output directory (default <desktop-native>/build/package)")
+ 	flag.StringVar(&notesFile, "notes", "", "release notes (Markdown file) for the feed")
+ 	flag.BoolVar(&p.rebuildServer, "rebuild-server", false, "run `pnpm build:server` in the repo first (otherwise only when bin/server.mjs is missing)")
+diff --git a/desktop-native/cmd/almapack/stage.go b/desktop-native/cmd/almapack/stage.go
+index ef7b41ff7..959c9ab3f 100644
+--- a/desktop-native/cmd/almapack/stage.go
++++ b/desktop-native/cmd/almapack/stage.go
+@@ -556,8 +556,16 @@ func (p *packer) stage() error {
+ 		logf("warning: THIRD_PARTY_NOTICES.md: %v", err)
+ 	}
+ 
+-	// Update feed of the native app.
+-	if err := os.WriteFile(filepath.Join(res, nupdate.ConfigFile), []byte(nupdate.ConfigText(p.feedURL, p.channel)), 0o644); err != nil {
++	// Update feed of the native app: the url, channel, product, source and
++	// signing key this build was asked for. A configuration the app would
++	// refuse at run time is refused here, before the build is made
++	// (nupdate/fork.go).
++	feed := nupdate.ConfigYAML(nupdate.ConfigOptions{URL: p.feedURL, Channel: p.channel,
++		Source: p.feedSource, Product: p.feedProduct, PublicKey: p.feedPubKey})
++	if err := nupdate.CheckConfigText(feed); err != nil {
++		return fmt.Errorf("the app-update.yml this build would carry is not usable: %w", err)
++	}
++	if err := os.WriteFile(filepath.Join(res, nupdate.ConfigFile), []byte(feed), 0o644); err != nil {
+ 		return err
+ 	}
+ 
+diff --git a/desktop-native/internal/app/pkgupd_updater.go b/desktop-native/internal/app/pkgupd_updater.go
+index 2604955ae..542a382b2 100644
+--- a/desktop-native/internal/app/pkgupd_updater.go
++++ b/desktop-native/internal/app/pkgupd_updater.go
+@@ -62,6 +62,12 @@ func (p *pkgUpdate) Install(ctx context.Context, progress func(done, total int64
+ var (
+ 	pkgOnce   sync.Once
+ 	pkgNative *nupdate.Updater // nil: not a packaged native build
++	// pkgFeedErr is why this build cannot update at all: its app-update.yml
++	// is one nupdate refuses (nupdate.ErrFeedConfig — a fork build without
++	// its own feed, product or signing key). Such a build reaches no other
++	// updater either: it reports the error instead of falling back to
++	// mygo.Updater or to the official feed (internal/nupdate/fork.go).
++	pkgFeedErr error
+ )
+ 
+ func pkgNativeUpdater() *nupdate.Updater {
+@@ -79,6 +85,9 @@ func pkgNativeUpdater() *nupdate.Updater {
+ 		exe, _ := os.Executable()
+ 		c, err := nupdate.Load(res, exe, mygo.App.Version())
+ 		if err != nil {
++			if errors.Is(err, nupdate.ErrFeedConfig) {
++				pkgFeedErr = err
++			}
+ 			if !errors.Is(err, nupdate.ErrNotPackaged) {
+ 				log.Printf("updater: %v", err)
+ 			}
+@@ -87,7 +96,7 @@ func pkgNativeUpdater() *nupdate.Updater {
+ 		if r := c.DisabledReason(); r != "" {
+ 			log.Printf("updater: %s cannot update itself: %s", c.Target, r)
+ 		}
+-		pkgNative = c3NewUpdater(c) // c3_updater.go: proxy, differential cache
++		pkgNative = c3NewUpdater(c)   // c3_updater.go: proxy, differential cache
+ 		go pkgNative.CleanLeftovers() // earlier updates' folders (Discord: tom)
+ 	})
+ 	return pkgNative
+@@ -104,6 +113,9 @@ func pkgUpdatesEnabled() bool {
+ 	if u := pkgNativeUpdater(); u != nil {
+ 		return u.Config.Enabled()
+ 	}
++	if pkgFeedErr != nil {
++		return false // a refused feed config is not a reason to use another updater
++	}
+ 	return mygo.Updater.Enabled()
+ }
+ 
+@@ -138,6 +150,9 @@ func pkgCheck(ctx context.Context) (*pkgUpdate, error) {
+ 		}
+ 		return &pkgUpdate{Version: up.Version, Notes: up.Notes, native: up}, nil
+ 	}
++	if pkgFeedErr != nil {
++		return nil, pkgFeedErr
++	}
+ 	up, err := mygo.Updater.Check(ctx)
+ 	if err != nil || up == nil {
+ 		return nil, err
+diff --git a/desktop-native/internal/nupdate/config.go b/desktop-native/internal/nupdate/config.go
+index cd06c8049..927b1daa8 100644
+--- a/desktop-native/internal/nupdate/config.go
++++ b/desktop-native/internal/nupdate/config.go
+@@ -1,6 +1,7 @@
+ package nupdate
+ 
+ import (
++	"crypto/ed25519"
+ 	"errors"
+ 	"fmt"
+ 	"os"
+@@ -41,41 +42,106 @@ type Config struct {
+ 	// unpacked zip in, K2KindNSIS runs the installer, K2KindAppImage
+ 	// replaces the AppImage file.
+ 	K2Kind string
++
++	// Source is which feed this build may read: SourceUpstream (the
++	// default, and what an app-update.yml without `source:` means) or
++	// SourceFork, which reads only the app's own fork's feed and never
++	// the official one (fork.go).
++	Source string
++	// PublicKey, when pinned, is the Ed25519 key every artifact's
++	// signature is checked against; a fork build must pin one (fork.go).
++	PublicKey ed25519.PublicKey
++
++	// urlSet: url was named by the config or ALMA_UPDATE_URL, not left at
++	// DefaultURL. A fork config needs it (fork.go).
++	urlSet bool
++	// pubKeyText is the `publicKey:` as written, parsed by validateFeed.
++	pubKeyText string
+ }
+ 
+-// Load reads ConfigFile from resources and applies the environment's
+-// overrides: ALMA_UPDATE_URL and ALMA_UPDATE_CHANNEL. exe is the running
+-// executable, version the running version.
+-func Load(resources, exe, version string) (*Config, error) {
+-	b, err := os.ReadFile(filepath.Join(resources, ConfigFile))
+-	if err != nil {
+-		if errors.Is(err, os.ErrNotExist) {
+-			return nil, ErrNotPackaged
++// newConfig is a Config with what an app-update.yml that names nothing
++// falls back to: the official feed.
++func newConfig(exe, version string) *Config {
++	return &Config{URL: DefaultURL, Channel: DefaultChannel, Product: Product, Version: version,
++		GOOS: runtime.GOOS, GOARCH: UpdateArch(runtime.GOOS, runtime.GOARCH, rosettaTranslated()), Exe: exe}
++}
++
++// applyConfig sets what an app-update.yml names.
++func (c *Config) applyConfig(text string) {
++	for _, line := range splitLines(text) {
++		if strings.HasPrefix(strings.TrimSpace(line), "#") {
++			continue
+ 		}
+-		return nil, err
+-	}
+-	c := &Config{URL: DefaultURL, Channel: DefaultChannel, Product: Product, Version: version, GOOS: runtime.GOOS, GOARCH: UpdateArch(runtime.GOOS, runtime.GOARCH, rosettaTranslated()), Exe: exe}
+-	for _, line := range splitLines(string(b)) {
+ 		k, v, ok := strings.Cut(line, ":")
+-		if !ok || strings.HasPrefix(strings.TrimSpace(line), "#") {
++		if !ok {
+ 			continue
+ 		}
+ 		v = unquote(strings.TrimSpace(v))
+ 		switch strings.TrimSpace(k) {
+ 		case "url":
+-			c.URL = v
++			c.URL, c.urlSet = v, true
+ 		case "channel":
+ 			c.Channel = v
+ 		case "product":
+ 			c.Product = v
++		case "source":
++			c.Source = strings.TrimSpace(v)
++		case "publicKey":
++			c.pubKeyText = strings.TrimSpace(v)
++		}
++	}
++}
++
++// applyEnv applies the environment's overrides: ALMA_UPDATE_URL,
++// ALMA_UPDATE_CHANNEL and ALMA_UPDATE_PUBKEY. A fork build takes none of
++// them (fork.go): its feed, channel and signing key are what the build
++// wrote into app-update.yml, so an environment that names one is refused
++// rather than obeyed or quietly ignored.
++func (c *Config) applyEnv() error {
++	if c.IsFork() {
++		for _, k := range envOverrides {
++			if strings.TrimSpace(os.Getenv(k)) != "" {
++				return fmt.Errorf("%w: source: fork does not take %s from the environment; its feed, channel and key are fixed by the build", ErrFeedConfig, k)
++			}
+ 		}
++		return nil
+ 	}
+ 	if v := strings.TrimSpace(os.Getenv("ALMA_UPDATE_URL")); v != "" {
+-		c.URL = v
++		c.URL, c.urlSet = v, true
+ 	}
+ 	if v := strings.TrimSpace(os.Getenv("ALMA_UPDATE_CHANNEL")); v != "" {
+ 		c.Channel = v
+ 	}
++	if v := strings.TrimSpace(os.Getenv(PublicKeyEnv)); v != "" {
++		c.pubKeyText = v
++	}
++	return nil
++}
++
++// Load reads ConfigFile from resources and applies the environment's
++// overrides: ALMA_UPDATE_URL, ALMA_UPDATE_CHANNEL and ALMA_UPDATE_PUBKEY —
++// none of which a fork build accepts (applyEnv). exe is the running
++// executable, version the running version.
++//
++// A config the build must not update from is refused (fork.go), and a
++// packaged build whose config is refused must not reach another feed: the
++// app reports it instead (internal/app/pkgupd_updater.go).
++func Load(resources, exe, version string) (*Config, error) {
++	b, err := os.ReadFile(filepath.Join(resources, ConfigFile))
++	if err != nil {
++		if errors.Is(err, os.ErrNotExist) {
++			return nil, ErrNotPackaged
++		}
++		return nil, err
++	}
++	c := newConfig(exe, version)
++	c.applyConfig(string(b))
++	if err := c.applyEnv(); err != nil {
++		return nil, err
++	}
++	if err := c.validateFeed(); err != nil {
++		return nil, err
++	}
+ 	if c.Target, err = InstallTarget(c.GOOS, exe); err != nil {
+ 		return nil, err
+ 	}
+@@ -94,9 +160,61 @@ func UpdateArch(goos, goarch string, translated bool) string {
+ 	return goarch
+ }
+ 
+-// ConfigText is the ConfigFile the packager writes.
++// ConfigOptions is what the packager writes into app-update.yml.
++type ConfigOptions struct {
++	// URL is the base the feed and its file URLs resolve against.
++	URL string
++	// Channel names the feed: <channel>-mac.yml, <channel>.yml (Windows), ….
++	Channel string
++	// Source is SourceUpstream ("" too) or SourceFork (fork.go).
++	Source string
++	// Product is the feed's `product:`; "" writes the official marker
++	// (ForkProduct for a SourceFork build).
++	Product string
++	// PublicKey is the base64 Ed25519 key the feed's signatures are
++	// checked against; a fork config needs it.
++	PublicKey string
++}
++
++// ConfigYAML is the ConfigFile the packager writes. A product left empty is
++// the official marker, or ForkProduct for a fork build.
++func ConfigYAML(o ConfigOptions) string {
++	product := o.Product
++	if product == "" {
++		product = Product
++		if o.Source == SourceFork {
++			product = ForkProduct
++		}
++	}
++	var b strings.Builder
++	b.WriteString("# Written by cmd/almapack: the native app's update feed (see PACKAGING.md).\n")
++	b.WriteString("provider: generic\n")
++	fmt.Fprintf(&b, "url: %s\n", quote(o.URL))
++	fmt.Fprintf(&b, "channel: %s\n", quote(o.Channel))
++	fmt.Fprintf(&b, "product: %s\n", quote(product))
++	if o.Source != "" && o.Source != SourceUpstream {
++		fmt.Fprintf(&b, "source: %s\n", quote(o.Source))
++	}
++	if o.PublicKey != "" {
++		fmt.Fprintf(&b, "publicKey: %s\n", quote(o.PublicKey))
++	}
++	return b.String()
++}
++
++// ConfigText is ConfigYAML for the official feed: byte for byte what
++// packagers wrote before the fork feed existed.
+ func ConfigText(url, channel string) string {
+-	return fmt.Sprintf("# Written by cmd/almapack: the native app's update feed (see PACKAGING.md).\nprovider: generic\nurl: %s\nchannel: %s\nproduct: %s\n", quote(url), quote(channel), Product)
++	return ConfigYAML(ConfigOptions{URL: url, Channel: channel})
++}
++
++// CheckConfigText reports whether an app-update.yml the packager is about to
++// write is one Load accepts, so a fork build is refused at build time rather
++// than at the user's first update check (fork.go). Environment overrides are
++// not read here: the packager passes its flags in.
++func CheckConfigText(text string) error {
++	c := newConfig("", "0.0.0")
++	c.applyConfig(text)
++	return c.validateFeed()
+ }
+ 
+ // InstallTarget is what an update of the app running exe replaces.
+diff --git a/desktop-native/internal/nupdate/feed.go b/desktop-native/internal/nupdate/feed.go
+index b04148d9b..efff12000 100644
+--- a/desktop-native/internal/nupdate/feed.go
++++ b/desktop-native/internal/nupdate/feed.go
+@@ -38,6 +38,10 @@ type File struct {
+ 	URL    string
+ 	SHA512 string // base64 of the SHA-512 digest, as electron-builder writes it
+ 	Size   int64
++	// Signature is the base64 Ed25519 signature over the artifact's raw
++	// SHA-512 digest (fork.go). A fork build requires it; the official
++	// feed does not carry one, and electron-updater ignores the field.
++	Signature string
+ }
+ 
+ // Feed is an electron-builder update feed (latest-mac.yml and friends),
+@@ -107,6 +111,8 @@ func ParseFeed(text string) (*Feed, error) {
+ 					cur.URL = v
+ 				case "sha512":
+ 					cur.SHA512 = v
++				case "signature":
++					cur.Signature = v
+ 				case "size":
+ 					n, err := strconv.ParseInt(v, 10, 64)
+ 					if err != nil {
+@@ -248,6 +254,11 @@ func (f *Feed) Marshal() []byte {
+ 	b.WriteString("files:\n")
+ 	for _, file := range f.Files {
+ 		fmt.Fprintf(&b, "  - url: %s\n    sha512: %s\n    size: %d\n", quote(file.URL), quote(file.SHA512), file.Size)
++		if file.Signature != "" {
++			// fork.go: an Ed25519 signature over the file's sha512 digest,
++			// which electron-updater ignores and a fork build requires.
++			fmt.Fprintf(&b, "    signature: %s\n", quote(file.Signature))
++		}
+ 	}
+ 	if f.Path != "" {
+ 		fmt.Fprintf(&b, "path: %s\nsha512: %s\n", quote(f.Path), quote(f.SHA512))
+diff --git a/desktop-native/internal/nupdate/fork.go b/desktop-native/internal/nupdate/fork.go
+new file mode 100644
+index 000000000..92d75694f
+--- /dev/null
++++ b/desktop-native/internal/nupdate/fork.go
+@@ -0,0 +1,391 @@
++package nupdate
++
++// The fork feed: a build that updates only from its own fork's releases.
++//
++// The official build reads the generic feed at DefaultURL (updates.alma.now)
++// and nothing else. A fork build must never do that: the official feed
++// carries upstream's product, versions and code, and an installed fork build
++// following it would be replaced by the official app. So a fork build writes
++// its own app-update.yml — `source: fork` — and the updater then refuses
++// every route back to the official feed, and every route to another
++// repository's releases:
++//
++//   - url: required, and it must be the fork's own GitHub release feed base,
++//     https://github.com/<owner>/<repo>/releases/latest/download — one
++//     repository, its latest published release. Any other host or path is
++//     refused instead of falling back to DefaultURL. (http to a loopback
++//     address stays for local test feeds; the artifact must still verify
++//     with the pinned key, so a local feed cannot install anything else.)
++//   - product: required, and it must be ForkProduct. The official marker
++//     (Product) is refused, so an official feed is refused even if a url
++//     were pointed at one, and so is a feed built for another fork.
++//   - publicKey: required. Every artifact must carry a signature that
++//     verifies with this Ed25519 key before anything is unpacked or swapped.
++//     This is the only integrity check the Windows and Linux paths have: the
++//     macOS bundle check (codesign, same TeamIdentifier) has no counterpart
++//     there, and the k2 installer check only compares Authenticode subjects
++//     when the running app is itself signed.
++//   - the environment: ALMA_UPDATE_URL, ALMA_UPDATE_CHANNEL and
++//     ALMA_UPDATE_PUBKEY are refused. A fork build's feed, channel and key
++//     are what the build wrote into app-update.yml; nothing in the
++//     environment may move them.
++//   - the feed's artifacts: every files[].url must resolve inside that same
++//     repository's releases (forkAssetAllowed). An absolute URL to another
++//     repository — or to any other host — is refused before it is fetched.
++//
++// The signature is detached: the feed's `files:` entry carries
++// `signature: <base64>`, an Ed25519 signature over the artifact's raw
++// SHA-512 digest (the 64 bytes the `sha512:` field is the base64 of). It is
++// checked against the digest of the downloaded bytes, which the download
++// paths have already matched to the feed's `sha512:`, so the key alone
++// decides which artifacts install — not the feed host, not the TLS
++// connection to it, and not the redirects it answers with.
++//
++// GitHub's release feed serves exactly this shape (verified 2026-12-27):
++// https://github.com/<owner>/<repo>/releases/latest/download/<channel>.yml
++// answers 302 -> .../releases/download/<tag>/<asset> -> 302 ->
++// https://release-assets.githubusercontent.com/... (a signed, short-lived
++// URL) -> 200, with `Accept-Ranges: bytes` (a Range request answers 206), so
++// a feed published as release assets works with the generic provider as it
++// is — `files[].url` resolves against the feed URL. Two consequences to
++// know: `latest` skips drafts and prereleases, so a fork release must be
++// published (not a draft, not flagged prerelease), and each hop leaves the
++// feed's host (allowed: integrity rests on sha512 and the pinned key, and
++// redirects may not leave https).
++
++import (
++	"crypto/ed25519"
++	"crypto/sha512"
++	"encoding/base64"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"net/url"
++	"os"
++	"strings"
++)
++
++// The `source:` of app-update.yml.
++const (
++	// SourceUpstream is the official feed (DefaultURL). It is what an
++	// app-update.yml without `source:` means, so every build written
++	// before the fork feed existed keeps updating as it did.
++	SourceUpstream = "upstream"
++	// SourceFork reads only the app's own fork's feed: an explicit url, a
++	// product of its own, and a pinned signing key (see the file comment).
++	SourceFork = "fork"
++)
++
++// ForkProduct is the `product:` a fork feed carries, and the only one a fork
++// build accepts. It is not the official marker (Product), so an official
++// feed is refused by a fork build and a fork feed by the official one; it is
++// also the same marker for every fork build, so a feed built for another
++// fork is refused too. The release tooling writes it (cmd/almapack's
++// -feed-product default, .github/onebot/release.mjs FEED_PRODUCT).
++const ForkProduct = "alma-native-onebot"
++
++// PublicKeyEnv overrides the `publicKey:` of app-update.yml, as
++// ALMA_UPDATE_URL overrides `url:`. A fork build refuses both.
++const PublicKeyEnv = "ALMA_UPDATE_PUBKEY"
++
++// envOverrides are the environment variables that move an official build to
++// another feed, channel or key. A fork build refuses all three (applyEnv).
++var envOverrides = []string{"ALMA_UPDATE_URL", "ALMA_UPDATE_CHANNEL", PublicKeyEnv}
++
++var (
++	// ErrFeedConfig is an app-update.yml this build cannot update from.
++	// A build whose config is refused must not reach any other feed
++	// either: the app reports the error instead of updating from one
++	// (internal/app/pkgupd_updater.go).
++	ErrFeedConfig = errors.New("nupdate: the feed configuration is not usable")
++	// ErrUnsigned is a fork feed's artifact that carries no signature, or
++	// one that does not verify with the pinned key.
++	ErrUnsigned = errors.New("nupdate: the update is not signed by the pinned key")
++	// ErrForeignAsset is a fork feed offering an artifact from another
++	// repository (or another host): the feed names its own repository in
++	// its URL, and an artifact outside it is never fetched (forkAssetAllowed).
++	ErrForeignAsset = errors.New("nupdate: the feed offers an artifact from another repository")
++)
++
++// IsFork reports whether this build reads only its own fork's feed.
++func (c *Config) IsFork() bool { return c != nil && c.Source == SourceFork }
++
++// ParsePublicKey reads the base64 Ed25519 public key a fork build pins
++// (32 bytes, standard base64, as the feed's sha512 digests are written).
++func ParsePublicKey(text string) (ed25519.PublicKey, error) {
++	text = strings.TrimSpace(text)
++	if text == "" {
++		return nil, errors.New("no public key")
++	}
++	b, err := base64.StdEncoding.DecodeString(text)
++	if err != nil {
++		return nil, fmt.Errorf("public key is not base64: %w", err)
++	}
++	if len(b) != ed25519.PublicKeySize {
++		return nil, fmt.Errorf("public key is %d bytes, an Ed25519 key is %d", len(b), ed25519.PublicKeySize)
++	}
++	return ed25519.PublicKey(b), nil
++}
++
++// SignDigest signs a file's raw SHA-512 digest, the value a feed's
++// `signature:` carries. The release tooling signs with the private key on
++// the machine that publishes a release; the key itself never belongs in a
++// build or in this repository.
++func SignDigest(priv ed25519.PrivateKey, digest []byte) string {
++	return base64.StdEncoding.EncodeToString(ed25519.Sign(priv, digest))
++}
++
++// SignFile is SignDigest for a file: the `signature:` of a feed entry for
++// path (z1_feed_sign.go of the release tooling).
++func SignFile(path string, priv ed25519.PrivateKey) (string, error) {
++	digest, err := FileDigest(path)
++	if err != nil {
++		return "", err
++	}
++	return SignDigest(priv, digest), nil
++}
++
++// VerifyDigest checks a `signature:` against a file's SHA-512 digest.
++func VerifyDigest(pub ed25519.PublicKey, digest []byte, sig string) error {
++	if len(pub) != ed25519.PublicKeySize {
++		return errors.New("no usable public key")
++	}
++	if len(digest) != sha512.Size {
++		return fmt.Errorf("digest is %d bytes, want %d", len(digest), sha512.Size)
++	}
++	b, err := base64.StdEncoding.DecodeString(strings.TrimSpace(sig))
++	if err != nil {
++		return fmt.Errorf("signature is not base64: %w", err)
++	}
++	if len(b) != ed25519.SignatureSize {
++		return fmt.Errorf("signature is %d bytes, an Ed25519 signature is %d", len(b), ed25519.SignatureSize)
++	}
++	if !ed25519.Verify(pub, digest, b) {
++		return errors.New("the signature does not verify with the pinned public key")
++	}
++	return nil
++}
++
++// FileDigest is the raw SHA-512 digest of a file: what a `signature:`
++// covers. It is read from the file, not from the feed, so the bytes that
++// are about to be unpacked are the bytes the key signed.
++func FileDigest(path string) ([]byte, error) {
++	f, err := os.Open(path)
++	if err != nil {
++		return nil, err
++	}
++	defer f.Close()
++	h := sha512.New()
++	if _, err := io.Copy(h, f); err != nil {
++		return nil, err
++	}
++	return h.Sum(nil), nil
++}
++
++// upstreamFeedHost is the host of the official feed (DefaultURL's).
++func upstreamFeedHost() string {
++	u, err := url.Parse(DefaultURL)
++	if err != nil {
++		return ""
++	}
++	return strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
++}
++
++// sameHost reports whether raw's host is host or a subdomain of it.
++func sameHost(raw, host string) bool {
++	if host == "" {
++		return false
++	}
++	u, err := url.Parse(strings.TrimSpace(raw))
++	if err != nil {
++		return false
++	}
++	h := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
++	return h != "" && (h == host || strings.HasSuffix(h, "."+host))
++}
++
++// forkFeedRepo is the repository of a fork feed base:
++//
++//	https://github.com/<owner>/<repo>/releases/latest/download
++//
++// — one repository, its latest published release, nothing else. The
++// repository is named by the build (cmd/almapack's -feed-url), never baked
++// into this source, so any fork can pin its own.
++func forkFeedRepo(u *url.URL) (owner, repo string, ok bool) {
++	if u == nil || u.Scheme != "https" || u.Port() != "" || u.RawQuery != "" || u.Fragment != "" {
++		return "", "", false
++	}
++	if !strings.EqualFold(u.Hostname(), "github.com") {
++		return "", "", false
++	}
++	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
++	if len(parts) != 5 || parts[2] != "releases" || parts[3] != "latest" || parts[4] != "download" {
++		return "", "", false
++	}
++	if parts[0] == "" || parts[1] == "" {
++		return "", "", false
++	}
++	return parts[0], parts[1], true
++}
++
++// githubReleaseAsset is the repository of a GitHub release asset URL:
++//
++//	https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>
++//	https://github.com/<owner>/<repo>/releases/latest/download/<asset>
++//
++// A feed's relative files[].url resolves to the second form, next to the
++// feed itself.
++func githubReleaseAsset(u *url.URL) (owner, repo string, ok bool) {
++	if u == nil || u.Scheme != "https" || u.Port() != "" {
++		return "", "", false
++	}
++	if !strings.EqualFold(u.Hostname(), "github.com") {
++		return "", "", false
++	}
++	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
++	if len(parts) < 6 || parts[0] == "" || parts[1] == "" || parts[2] != "releases" {
++		return "", "", false
++	}
++	switch {
++	case parts[3] == "download":
++		return parts[0], parts[1], parts[4] != "" && parts[5] != ""
++	case parts[3] == "latest" && parts[4] == "download":
++		return parts[0], parts[1], parts[5] != ""
++	}
++	return "", "", false
++}
++
++// localFeed reports whether u is a local test feed: http to a loopback
++// address, the same exception checkURL makes. It is the only thing besides
++// the fork's own GitHub release a fork build reads, and it cannot make the
++// build install anything: the artifact still has to verify with the pinned
++// key (verifyArtifact), which the feed host has no say in.
++func localFeed(u *url.URL) bool {
++	if u == nil || u.Scheme != "http" {
++		return false
++	}
++	host := u.Hostname()
++	return host == "localhost" || (net.ParseIP(host) != nil && net.ParseIP(host).IsLoopback())
++}
++
++// forkAssetAllowed refuses an artifact that is not the fork's own: the feed
++// names its repository in its URL, and every files[].url has to resolve
++// inside that repository's releases. An absolute URL to another repository —
++// or to any other host — is refused before it is fetched, so a fork feed
++// cannot point an install at a release it does not own.
++//
++// feedURL is the feed's own URL, the base with the feed's file name in it
++// (Config.FeedURL): the repository is the one that file sits in.
++func forkAssetAllowed(feedURL, abs *url.URL) error {
++	if localFeed(feedURL) {
++		if localFeed(abs) && abs.Host == feedURL.Host {
++			return nil
++		}
++		return fmt.Errorf("%w: %s leaves the local test feed %s", ErrForeignAsset, abs.Redacted(), feedURL.Redacted())
++	}
++	base := *feedURL
++	if parts := strings.Split(strings.Trim(base.Path, "/"), "/"); len(parts) == 6 {
++		base.Path = "/" + strings.Join(parts[:5], "/") // drop the feed's file name
++	}
++	owner, repo, ok := forkFeedRepo(&base)
++	if !ok {
++		return fmt.Errorf("%w: %s is not a fork feed base", ErrFeedConfig, feedURL.Redacted())
++	}
++	ao, ar, ok := githubReleaseAsset(abs)
++	if !ok || !strings.EqualFold(ao, owner) || !strings.EqualFold(ar, repo) {
++		return fmt.Errorf("%w: %s is not an asset of %s/%s", ErrForeignAsset, abs.Redacted(), owner, repo)
++	}
++	return nil
++}
++
++// validateFeed refuses a feed configuration this build must not run with.
++// It is what keeps a fork build off the official feed: a fork config is
++// never defaulted, never pointed at DefaultURL's host, never accepted
++// without a product of its own and a pinned signing key, and never read
++// from anywhere but the fork's own GitHub release feed. An upstream (or
++// older, `source:`-less) config passes unchanged.
++func (c *Config) validateFeed() error {
++	switch c.Source {
++	case "":
++		c.Source = SourceUpstream
++	case SourceUpstream:
++	case SourceFork:
++	default:
++		return fmt.Errorf("%w: unknown source %q (want %q or %q)", ErrFeedConfig, c.Source, SourceUpstream, SourceFork)
++	}
++	if c.pubKeyText != "" {
++		k, err := ParsePublicKey(c.pubKeyText)
++		if err != nil {
++			return fmt.Errorf("%w: %v", ErrFeedConfig, err)
++		}
++		c.PublicKey = k
++	}
++	if c.Source != SourceFork {
++		return nil
++	}
++	raw := strings.TrimSpace(c.URL)
++	if !c.urlSet || raw == "" {
++		return fmt.Errorf("%w: source: fork needs its own url (the official %s is never a fallback)", ErrFeedConfig, DefaultURL)
++	}
++	u, err := url.Parse(raw)
++	if err != nil || u.Host == "" {
++		return fmt.Errorf("%w: source: fork url %q is not a URL", ErrFeedConfig, raw)
++	}
++	if host := upstreamFeedHost(); sameHost(raw, host) {
++		return fmt.Errorf("%w: source: fork must not read the official feed (%s); name the fork's own feed", ErrFeedConfig, host)
++	}
++	if !localFeed(u) {
++		if _, _, ok := forkFeedRepo(u); !ok {
++			return fmt.Errorf("%w: source: fork reads its feed only from https://github.com/<owner>/<repo>/releases/latest/download (got %q)", ErrFeedConfig, raw)
++		}
++	}
++	if c.Product != ForkProduct {
++		return fmt.Errorf("%w: source: fork needs product %q (got %q; %q is the official feed's marker)", ErrFeedConfig, ForkProduct, c.Product, Product)
++	}
++	if len(c.PublicKey) == 0 {
++		return fmt.Errorf("%w: source: fork needs a publicKey (or %s): an artifact without a verified signature is never installed", ErrFeedConfig, PublicKeyEnv)
++	}
++	return nil
++}
++
++// verifyArtifact checks a downloaded artifact against the key the build
++// pins. Without a pinned key (the official feed) there is nothing to check
++// here: that mode has the feed's sha512 alone, as it always had.
++//
++// The digest is taken from the downloaded file again rather than reused
++// from the download: an update is installed from these bytes, so they are
++// what the key is checked against, whatever the download path did.
++func (up *Update) verifyArtifact(path string) error {
++	if up.u == nil || up.u.Config == nil || len(up.u.Config.PublicKey) == 0 {
++		return nil
++	}
++	c := up.u.Config
++	if strings.TrimSpace(up.File.Signature) == "" {
++		return fmt.Errorf("%w: %s carries no signature", ErrUnsigned, up.File.URL)
++	}
++	digest, err := FileDigest(path)
++	if err != nil {
++		return fmt.Errorf("nupdate: %w", err)
++	}
++	if err := VerifyDigest(c.PublicKey, digest, up.File.Signature); err != nil {
++		return fmt.Errorf("%w: %s: %v", ErrUnsigned, up.File.URL, err)
++	}
++	return nil
++}
++
++// httpsOnlyRedirect keeps a feed's redirects on a link checkURL accepts:
++// https anywhere, http only to loopback (a local test feed). A
++// release host does redirect — GitHub answers a release asset with 302 to
++// its CDN — and the host it leaves for is not part of the trust decision:
++// the artifact's sha512 and signature are (see the file comment).
++func httpsOnlyRedirect(req *http.Request, via []*http.Request) error {
++	if len(via) >= 10 {
++		return fmt.Errorf("nupdate: stopped after %d redirects", len(via))
++	}
++	if _, err := checkURL(req.URL.String()); err != nil {
++		return fmt.Errorf("nupdate: refusing a redirect to %s (https only)", req.URL.Redacted())
++	}
++	return nil
++}
+diff --git a/desktop-native/internal/nupdate/fork_test.go b/desktop-native/internal/nupdate/fork_test.go
+new file mode 100644
+index 000000000..d5bf65d1f
+--- /dev/null
++++ b/desktop-native/internal/nupdate/fork_test.go
+@@ -0,0 +1,572 @@
++package nupdate
++
++import (
++	"context"
++	"crypto/ed25519"
++	"crypto/rand"
++	"crypto/sha512"
++	"encoding/base64"
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"os"
++	"path/filepath"
++	"runtime"
++	"strings"
++	"testing"
++)
++
++// forkFeedBase is the shape a fork build's app-update.yml names: its own
++// repository's latest published release. No account name is baked into the
++// source — the build writes it.
++const forkFeedBase = "https://github.com/o/r/releases/latest/download/"
++
++// testKey returns a fresh Ed25519 key pair.
++func testKey(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey) {
++	t.Helper()
++	pub, priv, err := ed25519.GenerateKey(rand.Reader)
++	must(t, err)
++	return pub, priv
++}
++
++// forkConfigText is the app-update.yml a fork build carries. An empty url,
++// product or publicKey leaves the key out.
++func forkConfigText(url, product, publicKey string) string {
++	return ConfigYAML(ConfigOptions{URL: url, Channel: DefaultChannel, Source: SourceFork, Product: product, PublicKey: publicKey})
++}
++
++// forkResources writes text as app-update.yml into a temp resources dir and
++// returns it with an executable path Load accepts. The update env overrides
++// are cleared, so a test's own values are the only ones in play.
++func forkResources(t *testing.T, text string) (string, string) {
++	t.Helper()
++	t.Setenv("ALMA_UPDATE_URL", "")
++	t.Setenv("ALMA_UPDATE_CHANNEL", "")
++	t.Setenv(PublicKeyEnv, "")
++	res := t.TempDir()
++	must(t, os.WriteFile(filepath.Join(res, ConfigFile), []byte(text), 0o644))
++	exe := filepath.Join(t.TempDir(), "Alma", "alma")
++	if runtime.GOOS == "darwin" {
++		exe = filepath.Join(t.TempDir(), "Alma.app", "Contents", "MacOS", "Alma")
++	}
++	return res, exe
++}
++
++// The official feed is unchanged: packagers write the same bytes as before
++// the fork feed existed, and Load still defaults to updates.alma.now.
++func TestUpstreamConfigUnchanged(t *testing.T) {
++	want := "# Written by cmd/almapack: the native app's update feed (see PACKAGING.md).\n" +
++		"provider: generic\nurl: 'https://feeds.example.test/base/'\nchannel: latest\nproduct: alma-native\n"
++	if got := ConfigText("https://feeds.example.test/base/", DefaultChannel); got != want {
++		t.Fatalf("ConfigText changed:\n%s\nwant\n%s", got, want)
++	}
++	// An app-update.yml written before the fork feed existed: no url, no
++	// source, no key — the official feed, as it always was.
++	res, exe := forkResources(t, "provider: generic\nchannel: latest\nproduct: alma-native\n")
++	c, err := Load(res, exe, "1.0.0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if c.Source != SourceUpstream || c.IsFork() || c.URL != DefaultURL || c.Product != Product || len(c.PublicKey) != 0 {
++		t.Fatalf("upstream config %+v", c)
++	}
++	if got, want := c.FeedURL(), DefaultURL+FeedName(DefaultChannel, c.GOOS, c.GOARCH); got != want {
++		t.Fatalf("feed url %s, want %s", got, want)
++	}
++	// ALMA_UPDATE_URL still overrides it, as before.
++	t.Setenv("ALMA_UPDATE_URL", "http://127.0.0.1:9/")
++	c, err = Load(res, exe, "1.0.0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if c.URL != "http://127.0.0.1:9/" || c.Source != SourceUpstream {
++		t.Fatalf("upstream override %+v", c)
++	}
++}
++
++// A fork build never falls back to the official feed, and reads nothing but
++// its own repository's release feed: every way to leave that unconfigured or
++// misconfigured is refused at Load, not defaulted and not degraded.
++func TestForkConfigRefusesUnusableFeed(t *testing.T) {
++	pub, _ := testKey(t)
++	key := base64.StdEncoding.EncodeToString(pub)
++	shortKey := base64.StdEncoding.EncodeToString([]byte("short"))
++	for _, tc := range []struct {
++		name, text, wantErr string
++	}{
++		{"no url", forkConfigText("", ForkProduct, key), "needs its own url"},
++		{"official url", forkConfigText("https://updates.alma.now/", ForkProduct, key), "must not read the official feed"},
++		{"official subdomain", forkConfigText("https://feeds.updates.alma.now/base/", ForkProduct, key), "must not read the official feed"},
++		{"not a url", forkConfigText("feeds-here", ForkProduct, key), "is not a URL"},
++		{"another host", forkConfigText("https://feeds.example.test/base/", ForkProduct, key), "releases/latest/download"},
++		{"another github path", forkConfigText("https://github.com/o/r/releases/download/v1/", ForkProduct, key), "releases/latest/download"},
++		{"not a release feed", forkConfigText("https://github.com/o/r/", ForkProduct, key), "releases/latest/download"},
++		{"no repository", forkConfigText("https://github.com/releases/latest/download/", ForkProduct, key), "releases/latest/download"},
++		{"extra path", forkConfigText(forkFeedBase+"x/", ForkProduct, key), "releases/latest/download"},
++		{"query string", forkConfigText(forkFeedBase+"?ref=x", ForkProduct, key), "releases/latest/download"},
++		{"http to a public host", forkConfigText("http://github.com/o/r/releases/latest/download/", ForkProduct, key), "releases/latest/download"},
++		{"official product", forkConfigText(forkFeedBase, Product, key), "needs product"},
++		{"no product", "provider: generic\nurl: '" + forkFeedBase + "'\nchannel: latest\nsource: fork\npublicKey: " + key + "\n", "needs product"},
++		{"another fork's product", forkConfigText(forkFeedBase, "alma-native-other", key), "needs product"},
++		{"no public key", forkConfigText(forkFeedBase, ForkProduct, ""), "needs a publicKey"},
++		{"bad public key", forkConfigText(forkFeedBase, ForkProduct, "not-a-key"), "not base64"},
++		{"short public key", forkConfigText(forkFeedBase, ForkProduct, shortKey), "Ed25519"},
++		{"unknown source", "provider: generic\nurl: 'https://feeds.example.test/'\nchannel: latest\nproduct: " + ForkProduct + "\nsource: mirror\npublicKey: " + key + "\n", "unknown source"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			res, exe := forkResources(t, tc.text)
++			c, err := Load(res, exe, "1.0.0")
++			if !errors.Is(err, ErrFeedConfig) {
++				t.Fatalf("Load: %v (config %+v)", err, c)
++			}
++			if !strings.Contains(err.Error(), tc.wantErr) {
++				t.Fatalf("error %q does not mention %q", err, tc.wantErr)
++			}
++			// The packager refuses the same configuration before building.
++			if cerr := CheckConfigText(tc.text); !errors.Is(cerr, ErrFeedConfig) {
++				t.Fatalf("CheckConfigText: %v", cerr)
++			}
++		})
++	}
++}
++
++// A complete fork config loads and reads its own repository's feed. Nothing
++// in the environment may move it: a fork build refuses the overrides an
++// official build takes.
++func TestForkConfigLoadsItsOwnFeed(t *testing.T) {
++	pub, _ := testKey(t)
++	key := base64.StdEncoding.EncodeToString(pub)
++	text := forkConfigText(forkFeedBase, ForkProduct, key)
++	res, exe := forkResources(t, text)
++	if err := CheckConfigText(text); err != nil {
++		t.Fatalf("CheckConfigText: %v", err)
++	}
++	c, err := Load(res, exe, "1.0.0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !c.IsFork() || c.Product != ForkProduct || !c.PublicKey.Equal(pub) {
++		t.Fatalf("fork config %+v", c)
++	}
++	if got, want := c.FeedURL(), forkFeedBase+FeedName(DefaultChannel, c.GOOS, c.GOARCH); got != want {
++		t.Fatalf("feed url %s, want %s", got, want)
++	}
++	// A fork feed base without the trailing slash names the same release.
++	res2, exe2 := forkResources(t, forkConfigText(strings.TrimSuffix(forkFeedBase, "/"), ForkProduct, key))
++	if c, err := Load(res2, exe2, "1.0.0"); err != nil || !strings.HasPrefix(c.FeedURL(), forkFeedBase) {
++		t.Fatalf("feed base without a trailing slash: %+v %v", c, err)
++	}
++	// A local test feed is the one other thing a fork build reads: http to
++	// a loopback address, where the artifact still has to be signed.
++	res3, exe3 := forkResources(t, forkConfigText("http://127.0.0.1:9/feeds/", ForkProduct, key))
++	if c, err := Load(res3, exe3, "1.0.0"); err != nil || c.URL != "http://127.0.0.1:9/feeds/" {
++		t.Fatalf("local test feed: %+v %v", c, err)
++	}
++}
++
++// ALMA_UPDATE_URL, ALMA_UPDATE_CHANNEL and ALMA_UPDATE_PUBKEY are refused by
++// a fork build — not obeyed, not quietly ignored — so no environment can
++// point an installed fork build at another feed, channel or key.
++func TestForkConfigRefusesEnvOverride(t *testing.T) {
++	pub, _ := testKey(t)
++	key := base64.StdEncoding.EncodeToString(pub)
++	text := forkConfigText(forkFeedBase, ForkProduct, key)
++	for name, env := range map[string][2]string{
++		"url":     {"ALMA_UPDATE_URL", "https://github.com/other/repo/releases/latest/download/"},
++		"channel": {"ALMA_UPDATE_CHANNEL", "candidate"},
++		"key":     {PublicKeyEnv, key},
++	} {
++		t.Run(name, func(t *testing.T) {
++			res, exe := forkResources(t, text)
++			t.Setenv(env[0], env[1])
++			c, err := Load(res, exe, "1.0.0")
++			if !errors.Is(err, ErrFeedConfig) {
++				t.Fatalf("%s on a fork build: %v (config %+v)", env[0], err, c)
++			}
++			if !strings.Contains(err.Error(), env[0]) {
++				t.Fatalf("error %q does not name %s", err, env[0])
++			}
++		})
++	}
++	// The official feed keeps taking all three.
++	res, exe := forkResources(t, "provider: generic\nchannel: latest\nproduct: alma-native\n")
++	t.Setenv("ALMA_UPDATE_CHANNEL", "candidate")
++	t.Setenv(PublicKeyEnv, key)
++	c, err := Load(res, exe, "1.0.0")
++	if err != nil || c.Channel != "candidate" || len(c.PublicKey) == 0 {
++		t.Fatalf("upstream env overrides: %+v %v", c, err)
++	}
++}
++
++// The official feed's key is not the fork's: a signature made with another
++// key never verifies.
++func TestSignatureRoundTrip(t *testing.T) {
++	pub, priv := testKey(t)
++	other, _ := testKey(t)
++	digest := sha512.Sum512([]byte("an artifact"))
++	another := sha512.Sum512([]byte("another file"))
++	sig := SignDigest(priv, digest[:])
++	if err := VerifyDigest(pub, digest[:], sig); err != nil {
++		t.Fatalf("own signature: %v", err)
++	}
++	for name, err := range map[string]error{
++		"another key":  VerifyDigest(other, digest[:], sig),
++		"another file": VerifyDigest(pub, another[:], sig),
++		"tampered":     VerifyDigest(pub, digest[:], base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))),
++		"not base64":   VerifyDigest(pub, digest[:], "!!"),
++		"short":        VerifyDigest(pub, digest[:], "AAAA"),
++	} {
++		if err == nil {
++			t.Errorf("%s verified", name)
++		}
++	}
++	// The protocol the release tooling signs with: Ed25519 over the raw
++	// 64-byte SHA-512 digest, base64. Not the base64 text of the digest.
++	if err := VerifyDigest(pub, []byte(base64.StdEncoding.EncodeToString(digest[:])), sig); err == nil {
++		t.Error("a signature over the base64 text of the digest verified")
++	}
++}
++
++// A fork feed offers its own repository's artifacts only: the feed names the
++// repository in its URL, and a files[].url outside it is refused.
++func TestForkAssetStaysInItsOwnRepo(t *testing.T) {
++	feed := func(raw string) *url.URL {
++		u, err := url.Parse(raw)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return u
++	}
++	base := feed(forkFeedBase + "latest.yml")
++	for _, tc := range []struct {
++		name, asset string
++		wantErr     bool
++	}{
++		{"relative next to the feed", "alma-1.1.0-win-x64.zip", false},
++		{"its own download path", "https://github.com/o/r/releases/download/v1.1.0/alma-1.1.0-win-x64.zip", false},
++		{"its own latest path", forkFeedBase + "alma-1.1.0-win-x64.zip", false},
++		{"its own repository, other case", "https://github.com/O/R/releases/download/v1.1.0/alma-1.1.0-win-x64.zip", false},
++		{"another repository", "https://github.com/other/repo/releases/download/v1.1.0/alma-1.1.0-win-x64.zip", true},
++		{"another repository, relative escape", "../../../../other/repo/releases/download/v1.1.0/alma-1.1.0-win-x64.zip", true},
++		{"another host", "https://evil.example/alma-1.1.0-win-x64.zip", true},
++		{"its own host, not a release", "https://github.com/o/r/raw/main/alma-1.1.0-win-x64.zip", true},
++		{"its own repository, no tag", "https://github.com/o/r/releases/download/alma-1.1.0-win-x64.zip", true},
++		{"http to github", "http://github.com/o/r/releases/download/v1.1.0/alma-1.1.0-win-x64.zip", true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			abs := base.ResolveReference(feed(tc.asset))
++			err := forkAssetAllowed(base, abs)
++			if tc.wantErr {
++				if !errors.Is(err, ErrForeignAsset) {
++					t.Fatalf("%s: %v, want %v", abs, err, ErrForeignAsset)
++				}
++				return
++			}
++			if err != nil {
++				t.Fatalf("%s: %v", abs, err)
++			}
++		})
++	}
++	// A local test feed keeps to its own host.
++	local := feed("http://127.0.0.1:9/feeds/latest.yml")
++	if err := forkAssetAllowed(local, feed("http://127.0.0.1:9/feeds/alma.zip")); err != nil {
++		t.Fatalf("local asset: %v", err)
++	}
++	if err := forkAssetAllowed(local, feed("https://github.com/other/repo/releases/download/v1/a.zip")); !errors.Is(err, ErrForeignAsset) {
++		t.Fatalf("local feed offering a foreign asset: %v", err)
++	}
++}
++
++// newForkFeed serves a fork feed: version, product, artifact, and a
++// signature the sign function makes from the artifact's raw sha512 digest
++// (nil: the feed carries no signature at all). assetURL replaces the
++// feed's files[].url when it is not "".
++func newForkFeed(t *testing.T, version, product string, artifact []byte, sign func(digest []byte) string) *fakeFeed {
++	t.Helper()
++	return newForkFeedAt(t, version, product, artifact, sign, "")
++}
++
++func newForkFeedAt(t *testing.T, version, product string, artifact []byte, sign func(digest []byte) string, assetURL string) *fakeFeed {
++	t.Helper()
++	ff := &fakeFeed{zip: artifact, hits: map[string]int{}}
++	sum := sha512.Sum512(artifact)
++	name := ArtifactName(version, runtime.GOOS, runtime.GOARCH, "zip")
++	file := File{URL: name, SHA512: base64.StdEncoding.EncodeToString(sum[:]), Size: int64(len(artifact))}
++	if assetURL != "" {
++		file.URL = assetURL
++	}
++	if sign != nil {
++		file.Signature = sign(sum[:])
++	}
++	feed := &Feed{Version: version, Product: product, Files: []File{file}, Path: name, SHA512: file.SHA512,
++		ReleaseDate: "2026-12-27T00:00:00.000Z", ReleaseNotes: "- Fork release\n"}
++	ff.feed = feed.Marshal()
++	feedName := FeedName(DefaultChannel, runtime.GOOS, runtime.GOARCH)
++	ff.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		ff.hits[r.URL.Path]++
++		switch r.URL.Path {
++		case "/feeds/" + feedName:
++			w.Write(ff.feed)
++		case "/feeds/" + name:
++			w.Write(ff.zip)
++		default:
++			http.NotFound(w, r)
++		}
++	}))
++	t.Cleanup(ff.srv.Close)
++	return ff
++}
++
++// forkTestConfig is testConfig for a fork build.
++func forkTestConfig(ff *fakeFeed, target, exe, version string, pub ed25519.PublicKey) *Config {
++	c := testConfig(ff, target, exe, version)
++	c.Source, c.Product, c.PublicKey = SourceFork, ForkProduct, pub
++	return c
++}
++
++// A fork build refuses the official feed even when it is pointed at one:
++// the product marker is not the fork's.
++func TestForkCheckRefusesOfficialFeed(t *testing.T) {
++	target, exe := fakeApp(t, t.TempDir(), "1.0.0")
++	artifact := []byte("an artifact")
++	pub, priv := testKey(t)
++	ff := newForkFeed(t, "1.1.0", Product, artifact, func(d []byte) string { return SignDigest(priv, d) })
++	u := &Updater{Config: forkTestConfig(ff, target, exe, "1.0.0", pub)}
++	if _, err := u.Check(context.Background()); err == nil || !strings.Contains(err.Error(), "is not a "+ForkProduct+" feed") {
++		t.Fatalf("official feed offered to a fork build: %v", err)
++	}
++}
++
++// A fork feed without a signature is refused before anything is downloaded.
++func TestForkCheckRefusesUnsignedFeed(t *testing.T) {
++	target, exe := fakeApp(t, t.TempDir(), "1.0.0")
++	pub, _ := testKey(t)
++	ff := newForkFeed(t, "1.1.0", ForkProduct, []byte("an artifact"), nil)
++	u := &Updater{Config: forkTestConfig(ff, target, exe, "1.0.0", pub)}
++	if _, err := u.Check(context.Background()); !errors.Is(err, ErrUnsigned) {
++		t.Fatalf("unsigned fork feed: %v", err)
++	}
++	if len(ff.hits) != 1 { // the feed only: no artifact was fetched
++		t.Fatalf("fetched %v", ff.hits)
++	}
++}
++
++// A fork feed that offers an artifact from outside its own feed host is
++// refused at the check, before a byte of it is fetched — even signed.
++func TestForkCheckRefusesForeignAsset(t *testing.T) {
++	target, exe := fakeApp(t, t.TempDir(), "1.0.0")
++	pub, priv := testKey(t)
++	for name, assetURL := range map[string]string{
++		"another host":    "https://evil.example/alma-1.1.0-win-x64.zip",
++		"another repo":    "https://github.com/other/repo/releases/download/v1.1.0/alma-1.1.0-win-x64.zip",
++		"its own release": "https://github.com/o/r/releases/download/v1.1.0/alma-1.1.0-win-x64.zip",
++	} {
++		t.Run(name, func(t *testing.T) {
++			ff := newForkFeedAt(t, "1.1.0", ForkProduct, []byte("an artifact"),
++				func(d []byte) string { return SignDigest(priv, d) }, assetURL)
++			u := &Updater{Config: forkTestConfig(ff, target, exe, "1.0.0", pub)}
++			if _, err := u.Check(context.Background()); !errors.Is(err, ErrForeignAsset) {
++				t.Fatalf("foreign asset %s: %v, want %v", assetURL, err, ErrForeignAsset)
++			}
++			if len(ff.hits) != 1 { // the feed only
++				t.Fatalf("fetched %v", ff.hits)
++			}
++		})
++	}
++}
++
++// The downloaded bytes are what the pinned key is checked against: a valid
++// signature for the artifact is accepted, and one made with another key —
++// or over another artifact — installs nothing.
++func TestForkDownloadVerifiesSignature(t *testing.T) {
++	target, exe := fakeApp(t, t.TempDir(), "1.0.0")
++	next, _ := fakeApp(t, t.TempDir(), "1.1.0")
++	artifact := zipDir(t, next)
++	pub, priv := testKey(t)
++	otherPub, otherPriv := testKey(t)
++	for _, tc := range []struct {
++		name    string
++		pub     ed25519.PublicKey
++		sign    func(d []byte) string
++		wantErr bool
++	}{
++		{"signed", pub, func(d []byte) string { return SignDigest(priv, d) }, false},
++		{"other key", pub, func(d []byte) string { return SignDigest(otherPriv, d) }, true},
++		{"other digest", pub, func(d []byte) string { return SignDigest(priv, d[:32]) }, true},
++		{"no signature", pub, nil, true},
++		{"key pinned elsewhere", otherPub, func(d []byte) string { return SignDigest(priv, d) }, true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			ff := newForkFeed(t, "1.1.0", ForkProduct, artifact, tc.sign)
++			u := &Updater{Config: forkTestConfig(ff, target, exe, "1.0.0", tc.pub)}
++			up, err := u.Check(context.Background())
++			if tc.sign == nil {
++				// No signature in the feed: Check already refuses it.
++				if !errors.Is(err, ErrUnsigned) {
++					t.Fatalf("Check of an unsigned feed: %v", err)
++				}
++				return
++			}
++			if err != nil {
++				t.Fatal(err)
++			}
++			err = u.download(context.Background(), up, filepath.Join(t.TempDir(), "a.zip"), nil)
++			if tc.wantErr {
++				if !errors.Is(err, ErrUnsigned) {
++					t.Fatalf("download: %v, want %v", err, ErrUnsigned)
++				}
++				return
++			}
++			if err != nil {
++				t.Fatalf("download of a signed update: %v", err)
++			}
++		})
++	}
++}
++
++// Install refuses a wrongly signed artifact and leaves the installed app
++// exactly as it was.
++func TestForkInstallRefusesBadSignature(t *testing.T) {
++	installDir := t.TempDir()
++	target, exe := fakeApp(t, installDir, "1.0.0")
++	next, _ := fakeApp(t, t.TempDir(), "1.1.0")
++	artifact := zipDir(t, next)
++	pub, _ := testKey(t)
++	_, otherPriv := testKey(t)
++	ff := newForkFeed(t, "1.1.0", ForkProduct, artifact, func(d []byte) string { return SignDigest(otherPriv, d) })
++	u := &Updater{Config: forkTestConfig(ff, target, exe, "1.0.0", pub), Pid: -1}
++	up, err := u.Check(context.Background())
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := up.Install(context.Background(), nil); !errors.Is(err, ErrUnsigned) {
++		t.Fatalf("install: %v, want %v", err, ErrUnsigned)
++	}
++	if u.Staged() {
++		t.Fatal("staged an artifact that did not verify")
++	}
++	if entries, _ := os.ReadDir(installDir); len(entries) != 1 {
++		t.Fatalf("left %d entries behind", len(entries))
++	}
++	if b, _ := os.ReadFile(versionFile(target)); string(b) != "1.0.0" {
++		t.Fatalf("installed version changed to %q", b)
++	}
++}
++
++// The differential path assembles the artifact out of a cached base and
++// range requests, and it ends in the same check: the assembled bytes must
++// match the feed's sha512 and the pinned key, or nothing is installed. The
++// base in the cache is no way around the signature.
++func TestForkDifferentialDownloadVerifiesSignature(t *testing.T) {
++	old := c3Random(2, 4<<20)
++	next := c3Edit(old)
++	s := newC3Server(t)
++	pub, priv := testKey(t)
++	_, otherPriv := testKey(t)
++	sum := sha512.Sum512(next)
++	for _, tc := range []struct {
++		name    string
++		sign    func(d []byte) string
++		wantErr bool
++	}{
++		{"signed", func(d []byte) string { return SignDigest(priv, d) }, false},
++		{"other key", func(d []byte) string { return SignDigest(otherPriv, d) }, true},
++		{"no signature", nil, true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			cache := t.TempDir()
++			must(t, os.WriteFile(filepath.Join(cache, c3BaseName), old, 0o644))
++			u := &Updater{CacheDir: cache, Config: &Config{Source: SourceFork, Product: ForkProduct, PublicKey: pub}}
++			up := c3Update(t, s, u, next, true)
++			if tc.sign != nil {
++				up.File.Signature = tc.sign(sum[:])
++			}
++			dst := filepath.Join(t.TempDir(), "update.zip")
++			err := u.download(context.Background(), up, dst, nil)
++			if tc.wantErr {
++				if !errors.Is(err, ErrUnsigned) {
++					t.Fatalf("differential download: %v, want %v", err, ErrUnsigned)
++				}
++				if _, serr := os.Stat(dst); serr != nil {
++					t.Fatalf("the artifact was kept: %v", serr)
++				}
++				return
++			}
++			if err != nil {
++				t.Fatalf("differential download of a signed update: %v", err)
++			}
++			if !up.Incremental() {
++				t.Fatal("the differential path was not taken (test is blind)")
++			}
++		})
++	}
++}
++
++// A fork build asks its own feed's host for release notes: upstream's
++// releases list is never fetched.
++func TestForkNotesStayOnForkHost(t *testing.T) {
++	target, exe := fakeApp(t, t.TempDir(), "1.0.0")
++	pub, priv := testKey(t)
++	artifact := []byte("an artifact")
++	sign := func(d []byte) string { return SignDigest(priv, d) }
++	var hits int
++	notes := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		hits++
++		w.Write([]byte("[]"))
++	}))
++	defer notes.Close()
++	check := func(fork bool) int {
++		hits = 0
++		// The feed's own product decides which build it belongs to: an
++		// official build refuses a fork feed and the other way round.
++		product := Product
++		if fork {
++			product = ForkProduct
++		}
++		ff := newForkFeed(t, "1.1.0", product, artifact, sign)
++		cfg := forkTestConfig(ff, target, exe, "1.0.0", pub)
++		if !fork {
++			cfg.Source, cfg.Product, cfg.PublicKey = SourceUpstream, Product, nil
++		}
++		u := &Updater{Config: cfg, NotesURL: notes.URL + "/releases.json", NotesFeedURL: notes.URL + "/releases.atom"}
++		if _, err := u.Check(context.Background()); err != nil {
++			t.Fatal(err)
++		}
++		return hits
++	}
++	if n := check(false); n == 0 {
++		t.Fatal("the upstream config no longer reads the releases list (test is blind)")
++	}
++	if n := check(true); n != 0 {
++		t.Fatalf("a fork build read upstream's releases list %d times", n)
++	}
++}
++
++// Redirects may not leave https (a release host answers 302 to its CDN);
++// http stays for a local test feed only.
++func TestRedirectStaysOnHTTPS(t *testing.T) {
++	req := func(raw string) *http.Request {
++		r, err := http.NewRequest(http.MethodGet, raw, nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return r
++	}
++	first := req("https://github.example.test/o/r/releases/latest/download/latest.yml")
++	if err := httpsOnlyRedirect(req("https://release-assets.example.test/abc"), []*http.Request{first}); err != nil {
++		t.Fatalf("https redirect: %v", err)
++	}
++	if err := httpsOnlyRedirect(req("http://release-assets.example.test/abc"), []*http.Request{first}); err == nil {
++		t.Fatal("a redirect off https was followed")
++	}
++	local := req("http://127.0.0.1:9/feeds/latest.yml")
++	if err := httpsOnlyRedirect(req("http://127.0.0.1:9/feeds/moved/latest.yml"), []*http.Request{local}); err != nil {
++		t.Fatalf("local test feed redirect: %v", err)
++	}
++	// A client with its own policy keeps it.
++	c := &Updater{Client: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return nil }}}
++	if c.client().CheckRedirect == nil {
++		t.Fatal("the updater replaced a client's own redirect policy")
++	}
++}
+diff --git a/desktop-native/internal/nupdate/notes.go b/desktop-native/internal/nupdate/notes.go
+index f4a7c2a63..eefa18577 100644
+--- a/desktop-native/internal/nupdate/notes.go
++++ b/desktop-native/internal/nupdate/notes.go
+@@ -83,6 +83,15 @@ func (u *Updater) notesSince(ctx context.Context, feedURL *url.URL, from, to str
+ 			near = rels
+ 		}
+ 	}
++	if u.Config != nil && u.Config.IsFork() {
++		// A fork build asks its own feed's host for notes only: NotesURL and
++		// NotesFeedURL are upstream's releases list (fork.go), so the list
++		// beside the fork feed or the feed's own notes are used.
++		if near != nil {
++			return mergeNotes(near, from, to, u.language()), nil
++		}
++		return "", nil
++	}
+ 	if u.NotesURL == "" {
+ 		if near != nil {
+ 			return mergeNotes(near, from, to, u.language()), nil
+diff --git a/desktop-native/internal/nupdate/update.go b/desktop-native/internal/nupdate/update.go
+index 9589c943f..2b96a791f 100644
+--- a/desktop-native/internal/nupdate/update.go
++++ b/desktop-native/internal/nupdate/update.go
+@@ -77,10 +77,16 @@ type Update struct {
+ var ErrNoUpdate = errors.New("nupdate: up to date")
+ 
+ func (u *Updater) client() *http.Client {
+-	if u.Client != nil {
+-		return u.Client
++	c := u.Client
++	if c == nil {
++		c = http.DefaultClient
++	}
++	if c.CheckRedirect != nil {
++		return c // an explicit policy wins
+ 	}
+-	return http.DefaultClient
++	cc := *c
++	cc.CheckRedirect = httpsOnlyRedirect // fork.go: a feed host may redirect to its CDN, never off https
++	return &cc
+ }
+ 
+ // checkURL refuses anything but https, except http to a loopback address
+@@ -145,6 +151,12 @@ func (u *Updater) Check(ctx context.Context) (*Update, error) {
+ 	if !ok {
+ 		return nil, fmt.Errorf("nupdate: %s has no %s-%s zip", feedURL, OSName(c.GOOS), ArchName(c.GOARCH))
+ 	}
++	if len(c.PublicKey) > 0 && strings.TrimSpace(file.Signature) == "" {
++		// fork.go: a build that pins a key only installs signed artifacts,
++		// so a feed without a signature is refused before anything is
++		// downloaded for it.
++		return nil, fmt.Errorf("%w: %s lists no signature for %s", ErrUnsigned, feedURL, file.URL)
++	}
+ 	ref, err := url.Parse(file.URL)
+ 	if err != nil {
+ 		return nil, err
+@@ -153,6 +165,14 @@ func (u *Updater) Check(ctx context.Context) (*Update, error) {
+ 	if _, err := checkURL(abs.String()); err != nil {
+ 		return nil, err
+ 	}
++	if c.IsFork() {
++		// fork.go: a fork feed offers its own repository's artifacts only.
++		// A files[].url that points at another repository — or at any
++		// other host — is refused before it is fetched.
++		if err := forkAssetAllowed(feedURL, abs); err != nil {
++			return nil, err
++		}
++	}
+ 	notes := feed.ReleaseNotes // English: the workflow keeps translations out of the feeds
+ 	if notesSection.MatchString(notes) {
+ 		notes = localizeNotes(notes, u.language())
+@@ -290,7 +310,19 @@ var StallTimeout = 60 * time.Second
+ // ErrStalled is a download that received nothing for StallTimeout.
+ var ErrStalled = errors.New("nupdate: the download stalled (no data for a while); try again")
+ 
+-func (u *Updater) download(ctx context.Context, up *Update, dst string, progress func(done, total int64)) (err error) {
++// download fetches the update's artifact and checks it against the feed and,
++// when the build pins a signing key, against that key (fork.go) — on every
++// install path alike, so no kind of update can skip the check.
++func (u *Updater) download(ctx context.Context, up *Update, dst string, progress func(done, total int64)) error {
++	if err := u.downloadBytes(ctx, up, dst, progress); err != nil {
++		return err
++	}
++	return up.verifyArtifact(dst)
++}
++
++// downloadBytes writes the artifact to dst, checking its size and sha512
++// against the feed. hd1_supersede.go and c3_differential.go shorten it.
++func (u *Updater) downloadBytes(ctx context.Context, up *Update, dst string, progress func(done, total int64)) (err error) {
+ 	u.c3InFlight.Add(1)
+ 	defer u.c3InFlight.Add(-1)
+ 	ctx, stop := context.WithCancelCause(ctx)
+diff --git a/desktop-native/selftest.go b/desktop-native/selftest.go
+index 1d8512b6f..99db7fb87 100644
+--- a/desktop-native/selftest.go
++++ b/desktop-native/selftest.go
+@@ -60,7 +60,7 @@ func selfTest(args []string) int {
+ 	if res, err := mygo.App.Path(mygo.PathResources); err == nil {
+ 		report["resources"] = res
+ 		if c, err := nupdate.Load(res, exe, mygo.App.Version()); err == nil {
+-			report["update"] = map[string]any{"feed": c.FeedURL(), "channel": c.Channel, "product": c.Product, "target": c.Target, "enabled": c.Enabled()}
++			report["update"] = map[string]any{"feed": c.FeedURL(), "channel": c.Channel, "product": c.Product, "source": c.Source, "signed": len(c.PublicKey) > 0, "target": c.Target, "enabled": c.Enabled()}
+ 		} else {
+ 			report["update"] = err.Error()
+ 		}
+@@ -249,12 +249,23 @@ func selfTestUpdate(feed string) int {
+ 		report["error"] = err.Error()
+ 		return 1
+ 	}
+-	os.Setenv("ALMA_UPDATE_URL", feed)
++	// A fork build's feed is fixed by the build (nupdate/fork.go): neither
++	// the argument nor ALMA_UPDATE_URL may move it, so a fork build is
++	// tested against the feed its app-update.yml names.
+ 	c, err := nupdate.Load(res, exe, mygo.App.Version())
+ 	if err != nil {
+ 		report["error"] = err.Error()
+ 		return 1
+ 	}
++	if c.IsFork() {
++		report["feed_arg_ignored"] = feed != ""
++	} else {
++		os.Setenv("ALMA_UPDATE_URL", feed)
++		if c, err = nupdate.Load(res, exe, mygo.App.Version()); err != nil {
++			report["error"] = err.Error()
++			return 1
++		}
++	}
+ 	report["current"], report["feed"], report["enabled"] = c.Version, c.FeedURL(), c.Enabled()
+ 	report["kind"] = c.K2Kind // k2: "" zip swap, nsis, appimage
+ 	u := &nupdate.Updater{Config: c}

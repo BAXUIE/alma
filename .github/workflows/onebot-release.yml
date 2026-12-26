@@ -1,0 +1,851 @@
+name: OneBot fork · candidate build
+
+# Manual-only candidate build for the OneBot fork.
+#
+# What this workflow is allowed to do
+#   * pick one official upstream commit (upstreamRef -> a tag -> one peeled sha),
+#   * prove the OneBot patch series on top of it is the series that was reviewed,
+#   * prove the OneBot compatibility gate still passes,
+#   * build on Windows and leave a CANDIDATE artifact,
+#   * and, with releaseChannel=draft, leave a DRAFT Release a human still has to publish.
+#
+# What it must never do — enforced by the guards below
+#   * start on its own (no push / pull_request / schedule trigger anywhere),
+#   * publish a Release (publishDraft=true is refused, the draft job never passes
+#     --latest and never edits the release out of draft),
+#   * install anything, on any machine (a green run ends at an artifact; installing
+#     is a separate human action through the Alma OneBot updater),
+#   * build a tree that differs from the reviewed one.
+#
+# A green run means "this official version + this patch series still builds and the
+# OneBot behaviours still pass". It does not mean anything has been installed.
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstreamRef:
+        description: >-
+          Official upstream baseline to build on: "latest" (the numerically latest
+          stable vX.Y.Z tag of the official repo, resolved read-only) or an explicit
+          tag such as v0.4.3067. The build is refused unless the OneBot patch series
+          verifies against exactly this baseline.
+        required: true
+        default: v0.4.3067
+        type: string
+      releaseChannel:
+        description: >-
+          Where the build lands. candidate = workflow artifact only.
+          draft = workflow artifact plus a DRAFT GitHub Release (a human still has to
+          press "Publish release"; this workflow never does).
+        required: true
+        default: candidate
+        type: choice
+        options:
+          - candidate
+          - draft
+      publishDraft:
+        description: >-
+          Latch, not a switch. Publishing a draft is a human click on the GitHub
+          Releases page, so this workflow refuses to run when it is true.
+        required: true
+        default: false
+        type: boolean
+
+# Nothing but a human pressing "Run workflow".
+permissions:
+  contents: read
+
+concurrency:
+  group: onebot-candidate-${{ github.repository }}-${{ inputs.upstreamRef }}-${{ inputs.releaseChannel }}
+  cancel-in-progress: false
+
+jobs:
+  # ------------------------------------------------------------------------
+  # 0. Inputs + the publish boundary
+  # ------------------------------------------------------------------------
+  preflight:
+    name: Preflight · manual run, publish boundary
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      upstream_ref: ${{ steps.guard.outputs.upstream_ref }}
+      release_channel: ${{ steps.guard.outputs.release_channel }}
+      feed_base: ${{ steps.guard.outputs.feed_base }}
+      public_key: ${{ steps.guard.outputs.public_key }}
+    steps:
+      - name: Guard the inputs and refuse to publish
+        id: guard
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          UPSTREAM_REF: ${{ inputs.upstreamRef }}
+          RELEASE_CHANNEL: ${{ inputs.releaseChannel }}
+          PUBLISH_DRAFT: ${{ inputs.publishDraft }}
+          THIS_REPO: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+          ALMA_UPDATE_PUBKEY: ${{ vars.ALMA_UPDATE_PUBKEY }}
+        run: |
+          set -euo pipefail
+          die() { echo "::error title=release guard::$1"; exit 1; }
+
+          # 1) A human has to press the button. This workflow declares no other
+          #    trigger, and this guard keeps that true if one ever gets added.
+          [ "$EVENT_NAME" = "workflow_dispatch" ] \
+            || die "only workflow_dispatch may run this workflow; got '$EVENT_NAME'"
+
+          # 2) Never build a fork release inside the official upstream repository.
+          [ "$THIS_REPO" != "yetone/alma" ] \
+            || die "refusing to run inside the official upstream repository yetone/alma"
+
+          # 3) publishDraft is a latch, not a switch.
+          if [ "$PUBLISH_DRAFT" = "true" ]; then
+            die "publishDraft=true is refused. This workflow can only leave a DRAFT release; publishing it is a human click on the Releases page."
+          fi
+
+          # 4) upstreamRef: "latest", or an explicit stable vX.Y.Z tag.
+          #    The tag match is a whole-string bash regex, never a line-based
+          #    grep: grep succeeds when ANY line matches, so a multi-line value
+          #    would pass on its first line and leak the rest into $GITHUB_OUTPUT
+          #    and into the scripts the tag is handed to.
+          case "$UPSTREAM_REF" in
+            *$'\n'*|*$'\r'*) die "upstreamRef must be a single line; got a multi-line value" ;;
+          esac
+          if [ "$UPSTREAM_REF" = "latest" ]; then
+            echo "baseline: latest stable official tag (resolved read-only in the next job)"
+          elif [[ "$UPSTREAM_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "baseline: pinned official tag $UPSTREAM_REF"
+          else
+            die "upstreamRef must be 'latest' or a stable tag like v0.4.3067; got '$UPSTREAM_REF'"
+          fi
+
+          # 5) Both channels are non-publishing; they differ only in where the
+          #    build lands (workflow artifact vs workflow artifact + draft release).
+          case "$RELEASE_CHANNEL" in
+            candidate) ;;
+            draft) ;;
+            *) die "releaseChannel must be 'candidate' or 'draft'; got '$RELEASE_CHANNEL'" ;;
+          esac
+
+          # 6) The pinned Ed25519 public key is a repository VARIABLE: it is not
+          #    a secret, and every artifact the fork publishes must be signed by
+          #    the matching private key (nupdate/fork.go). A fork build with no
+          #    key cannot update itself at all, so there is no point building one.
+          key="$(printf '%s' "${ALMA_UPDATE_PUBKEY:-}" | tr -d '[:space:]')"
+          [ -n "$key" ] \
+            || die "repository variable ALMA_UPDATE_PUBKEY is not set: a fork build pins the Ed25519 key its updates are signed with (Settings -> Secrets and variables -> Actions -> Variables)"
+          printf '%s' "$key" | grep -qE '^[A-Za-z0-9+/]+={0,2}$' \
+            || die "ALMA_UPDATE_PUBKEY is not base64"
+          decoded_len="$(printf '%s' "$key" | base64 -d 2>/dev/null | wc -c | tr -d ' ')"
+          [ "$decoded_len" = "32" ] \
+            || die "ALMA_UPDATE_PUBKEY decodes to $decoded_len bytes; an Ed25519 public key is 32"
+
+          # 7) Where the feed lives: the fork's own release assets. A fork build
+          #    must never read the official feed (updates.alma.now).
+          feed_base="${SERVER_URL}/${THIS_REPO}/releases/latest/download/"
+          case "$feed_base" in
+            https://*) ;;
+            *) die "the feed base $feed_base is not https" ;;
+          esac
+
+          {
+            echo "upstream_ref=$UPSTREAM_REF"
+            echo "release_channel=$RELEASE_CHANNEL"
+            echo "feed_base=$feed_base"
+            echo "public_key=$key"
+          } >> "$GITHUB_OUTPUT"
+
+  # ------------------------------------------------------------------------
+  # 1. Pick one official commit. Read-only probe; nothing is cloned or written.
+  # ------------------------------------------------------------------------
+  upstream:
+    name: Resolve official baseline · pin one commit
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      # The official upstream this fork tracks. Override per repository with the
+      # repository variable ALMA_UPSTREAM_URL if the fork mirrors it elsewhere.
+      UPSTREAM_URL: ${{ vars.ALMA_UPSTREAM_URL || 'https://github.com/yetone/alma.git' }}
+    outputs:
+      tag: ${{ steps.probe.outputs.tag }}
+      version: ${{ steps.probe.outputs.version }}
+      commit: ${{ steps.probe.outputs.commit }}
+      tag_object: ${{ steps.probe.outputs.tag_object }}
+      annotated: ${{ steps.probe.outputs.annotated }}
+    steps:
+      - name: Read-only tag probe (git ls-remote --tags)
+        id: probe
+        shell: bash
+        env:
+          UPSTREAM_REF: ${{ needs.preflight.outputs.upstream_ref }}
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+          die() { echo "::error title=upstream probe::$1"; exit 1; }
+
+          raw="$(git ls-remote --tags "$UPSTREAM_URL")" || die "git ls-remote $UPSTREAM_URL failed"
+
+          if [ "$UPSTREAM_REF" = "latest" ]; then
+            tag="$(printf '%s\n' "$raw" \
+              | awk '{print $2}' \
+              | sed -n 's|^refs/tags/||p' \
+              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+              | sort -V \
+              | tail -n 1)"
+          else
+            tag="$UPSTREAM_REF"
+          fi
+          [ -n "$tag" ] || die "$UPSTREAM_URL exposes no stable vX.Y.Z tag matching '$UPSTREAM_REF'"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "resolved tag '$tag' is not a stable vX.Y.Z tag"
+
+          obj="$(printf '%s\n' "$raw" | awk -v r="refs/tags/$tag" '$2 == r { print $1 }')"
+          peeled="$(printf '%s\n' "$raw" | awk -v r="refs/tags/$tag^{}" '$2 == r { print $1 }')"
+          [ -n "$obj" ] || die "tag $tag does not exist in $UPSTREAM_URL"
+
+          if [ -n "$peeled" ]; then
+            commit="$peeled"
+            annotated=true
+          else
+            commit="$obj"
+            annotated=false
+          fi
+          printf '%s' "$commit" | grep -qE '^[0-9a-f]{40}$' \
+            || die "resolved commit '$commit' is not a 40-hex sha"
+
+          version="${tag#v}"
+          echo "tag          : $tag"
+          echo "version      : $version"
+          echo "commit       : $commit"
+          echo "tag object   : $obj (annotated=$annotated)"
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "commit=$commit"
+            echo "tag_object=$obj"
+            echo "annotated=$annotated"
+          } >> "$GITHUB_OUTPUT"
+
+  # ------------------------------------------------------------------------
+  # 2. 补丁源校验 + OneBot compat gate. Both must pass or nothing is built.
+  # ------------------------------------------------------------------------
+  verify:
+    name: Patch source check + OneBot compat gate
+    needs: [preflight, upstream]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      UPSTREAM_URL: ${{ vars.ALMA_UPSTREAM_URL || 'https://github.com/yetone/alma.git' }}
+      GIT_TERMINAL_PROMPT: '0'
+    outputs:
+      commit: ${{ steps.patchsource.outputs.commit }}
+      tree: ${{ steps.patchsource.outputs.tree }}
+      replayed: ${{ steps.patchsource.outputs.replayed }}
+      patch_version: ${{ steps.patchsource.outputs.patch_version }}
+    steps:
+      - name: Check out the fork
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The default branch carries the release machinery only — the patch
+      # series, its manifest, the anchors and these workflows. The code tree is
+      # derived here: the selected official baseline plus
+      # .github/onebot/patches, applied in a throwaway index and materialized
+      # into onebot-tree/. Nothing of this repository's refs is moved.
+      - name: 补丁源校验 · apply the pinned OneBot patch series to the baseline
+        id: patchsource
+        run: >-
+          node .github/onebot/release.mjs verify-series
+          --repo .
+          --manifest .github/onebot/series-manifest.json
+          --patches-dir .github/onebot/patches
+          --upstream-tag "${{ needs.upstream.outputs.tag }}"
+          --upstream-commit "${{ needs.upstream.outputs.commit }}"
+          --upstream-url "$UPSTREAM_URL"
+          --tree-dir onebot-tree
+          --github-output "$GITHUB_OUTPUT"
+
+      - name: Set up Go (version from the verified tree's go.mod)
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: onebot-tree/desktop-native/go.mod
+          cache-dependency-path: |
+            onebot-tree/desktop-native/go.sum
+            onebot-tree/server-go/go.sum
+
+      - name: OneBot compat gate · static anchors
+        id: anchors
+        run: >-
+          node .github/onebot/release.mjs verify-anchors
+          --repo onebot-tree
+          --anchors .github/onebot/compat-anchors.json
+          --github-output "$GITHUB_OUTPUT"
+
+      - name: OneBot compat gate · 22 named Go regression tests
+        working-directory: onebot-tree/server-go
+        env:
+          # Passed through the environment, never interpolated into the script.
+          GATE_REGEX: ${{ steps.anchors.outputs.go_test_regex }}
+        run: |
+          set -o pipefail
+          go test ./internal/onebot/ -count=1 -v -run "$GATE_REGEX" 2>&1 \
+            | tee "$GITHUB_WORKSPACE/gate-onebot.log"
+
+      - name: OneBot compat gate · assert every named test reported PASS
+        run: >-
+          node .github/onebot/release.mjs assert-gotest
+          --log gate-onebot.log
+          --anchors .github/onebot/compat-anchors.json
+
+      - name: OneBot anchor check (scripts/onebot/verify-anchors.sh)
+        run: bash onebot-tree/scripts/onebot/verify-anchors.sh --root onebot-tree
+
+      - name: Record the verified tree
+        run: |
+          {
+            echo "### Patch source check + OneBot compat gate"
+            echo ""
+            echo "| item | value |"
+            echo "|---|---|"
+            echo "| official baseline | \`${{ needs.upstream.outputs.tag }}\` = \`${{ needs.upstream.outputs.commit }}\` |"
+            echo "| patch version | \`${{ steps.patchsource.outputs.patch_version }}\` |"
+            echo "| replayed onto the selected baseline | \`${{ steps.patchsource.outputs.replayed }}\` |"
+            echo "| verified commit | \`${{ steps.patchsource.outputs.commit }}\` |"
+            echo "| verified tree | \`${{ steps.patchsource.outputs.tree }}\` |"
+            echo "| OneBot compat gate | static anchors OK, 22/22 named Go tests PASS |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ------------------------------------------------------------------------
+  # 3. Windows build. Runs only after the gate passed, and only on the tree the
+  #    gate verified.
+  # ------------------------------------------------------------------------
+  build:
+    name: Windows build · candidate bundle
+    needs: [preflight, upstream, verify]
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      UPSTREAM_URL: ${{ vars.ALMA_UPSTREAM_URL || 'https://github.com/yetone/alma.git' }}
+      GIT_TERMINAL_PROMPT: '0'
+    outputs:
+      artifact_name: ${{ steps.meta.outputs.artifact_name }}
+      release_assets_unsigned: ${{ steps.meta.outputs.release_assets_unsigned }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      candidate_sha256: ${{ steps.stage.outputs.candidate_sha256 }}
+      asset_name: ${{ steps.package.outputs.asset_name }}
+      feed_name: ${{ steps.package.outputs.feed_name }}
+      feed_sha256: ${{ steps.package.outputs.feed_sha256 }}
+      asset_size: ${{ steps.package.outputs.asset_size }}
+    steps:
+      - name: Check out with LF line endings (the verified tree is LF)
+        run: git config --global core.autocrlf false
+
+      - name: Check out the fork
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Rebuilds the same tree the gate verified — same baseline, same committed
+      # patch series, same pinned identity — and refuses to continue if either
+      # the tree or the applied state differs from what the verify job recorded.
+      - name: 补丁源校验 · rebuild the verified tree
+        run: >-
+          node .github/onebot/release.mjs verify-series
+          --repo .
+          --manifest .github/onebot/series-manifest.json
+          --patches-dir .github/onebot/patches
+          --upstream-tag "${{ needs.upstream.outputs.tag }}"
+          --upstream-commit "${{ needs.upstream.outputs.commit }}"
+          --upstream-url "$UPSTREAM_URL"
+          --tree-dir onebot-tree
+          --assert-tree "${{ needs.verify.outputs.tree }}"
+          --assert-commit "${{ needs.verify.outputs.commit }}"
+
+      - name: Set up Go (version from the verified tree's go.mod)
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: onebot-tree/desktop-native/go.mod
+          cache-dependency-path: |
+            onebot-tree/desktop-native/go.sum
+            onebot-tree/server-go/go.sum
+
+      - name: Set up pnpm (version from packageManager in the verified package.json)
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+        with:
+          package_json_file: onebot-tree/package.json
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: onebot-tree/pnpm-lock.yaml
+
+      - name: OneBot compat gate · static anchors on the build tree
+        run: >-
+          node .github/onebot/release.mjs verify-anchors
+          --repo onebot-tree
+          --anchors .github/onebot/compat-anchors.json
+
+      - name: Name the candidate
+        id: meta
+        shell: bash
+        env:
+          PATCH_VERSION: ${{ needs.verify.outputs.patch_version }}
+          UPSTREAM_TAG: ${{ needs.upstream.outputs.tag }}
+          REPLAYED: ${{ needs.verify.outputs.replayed }}
+        run: |
+          set -euo pipefail
+          suffix=""
+          if [ "$REPLAYED" = "true" ]; then suffix="-on-${UPSTREAM_TAG}"; fi
+          echo "artifact_name=onebot-candidate-${PATCH_VERSION}${suffix}" >> "$GITHUB_OUTPUT"
+          echo "release_assets_unsigned=onebot-assets-unsigned-${PATCH_VERSION}${suffix}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${PATCH_VERSION}${suffix}" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies
+        working-directory: onebot-tree
+        run: pnpm install --frozen-lockfile
+
+      - name: Build the browser UI
+        working-directory: onebot-tree
+        run: pnpm build:web
+
+      - name: Build the Node server bundle
+        working-directory: onebot-tree
+        run: pnpm build:server
+
+      - name: Build the Go server
+        working-directory: onebot-tree/server-go
+        run: go build -trimpath -o alma-server.exe ./cmd/alma-server
+
+      - name: Build the desktop app
+        working-directory: onebot-tree/desktop-native
+        run: go build -trimpath -o Alma.exe .
+
+      # The artifact boundary: a candidate bundle with a manifest and checksums.
+      # No installer is produced and nothing is installed.
+      - name: Stage the candidate artifact
+        id: stage
+        shell: bash
+        run: >-
+          node .github/onebot/release.mjs stage
+          --repo onebot-tree
+          --out dist-candidate
+          --version "${{ needs.verify.outputs.patch_version }}"
+          --commit "${{ needs.verify.outputs.commit }}"
+          --tree "${{ needs.verify.outputs.tree }}"
+          --upstream-tag "${{ needs.upstream.outputs.tag }}"
+          --upstream-commit "${{ needs.upstream.outputs.commit }}"
+          --gate "static anchors + 22/22 named Go tests passed (verify job); tree rebuilt and matched"
+          --github-output "$GITHUB_OUTPUT"
+
+      - name: Upload the candidate as a workflow artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.meta.outputs.artifact_name }}
+          path: dist-candidate
+          retention-days: 14
+          if-no-files-found: error
+
+      # The release assets are built separately from the candidate bundle: the
+      # Actions artifact above is the reviewable build output, these files are
+      # what the native updater's generic feed advertises.
+      #
+      # cmd/almapack is the repo's own packager: it stages the bundled Node
+      # runtime, the server bundle and its workers, the runtime node_modules,
+      # the web UI, the Go server, the Alma Screen service, the VERSION stamp
+      # and app-update.yml — the app the updater swaps in. It is told the fork
+      # feed, so the app-update.yml it writes names this repository's releases
+      # and the pinned key; package-windows refuses anything else.
+      - name: Package the native app (cmd/almapack)
+        working-directory: onebot-tree/desktop-native
+        env:
+          ALMA_FEED_URL: ${{ needs.preflight.outputs.feed_base }}
+          ALMA_UPDATE_PUBKEY: ${{ needs.preflight.outputs.public_key }}
+          ALMA_NATIVE_VERSION: ${{ needs.verify.outputs.patch_version }}
+        run: |
+          set -euo pipefail
+          go run ./cmd/almapack \
+            -target windows/amd64 \
+            -version "$ALMA_NATIVE_VERSION" \
+            -feed-source fork \
+            -feed-url "$ALMA_FEED_URL" \
+            -feed-product alma-native-onebot \
+            -feed-pubkey "$ALMA_UPDATE_PUBKEY" \
+            -out build/package \
+            -skip-feed
+
+      - name: Verify the packaged app is complete
+        shell: bash
+        run: >-
+          node .github/onebot/release.mjs verify-app
+          --app onebot-tree/desktop-native/build/package/app/windows-amd64
+          --version "${{ needs.verify.outputs.patch_version }}"
+          --feed-url "${{ needs.preflight.outputs.feed_base }}"
+          --public-key "${{ needs.preflight.outputs.public_key }}"
+
+      - name: Package the Windows x64 updater asset and its feed
+        id: package
+        shell: bash
+        run: >-
+          node .github/onebot/release.mjs package-windows
+          --app onebot-tree/desktop-native/build/package/app/windows-amd64
+          --out dist-release
+          --version "${{ needs.verify.outputs.patch_version }}"
+          --feed-url "${{ needs.preflight.outputs.feed_base }}"
+          --public-key "${{ needs.preflight.outputs.public_key }}"
+          --github-output "$GITHUB_OUTPUT"
+
+      # Everything the updater checks except the signature, which is made in the
+      # separate protected job below and never in a job that runs the build.
+      - name: Verify the feed against the staged zip
+        shell: bash
+        run: >-
+          node .github/onebot/release.mjs verify-feed
+          --dir dist-release
+          --feed latest.yml
+          --version "${{ needs.verify.outputs.patch_version }}"
+          --feed-url "${{ needs.preflight.outputs.feed_base }}"
+          --public-key "${{ needs.preflight.outputs.public_key }}"
+          --unsigned-ok
+
+      - name: Upload the UNSIGNED asset bundle as its own workflow artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.meta.outputs.release_assets_unsigned }}
+          path: dist-release
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Record the candidate
+        run: |
+          {
+            echo "### Windows build"
+            echo ""
+            echo "| item | value |"
+            echo "|---|---|"
+            echo "| candidate artifact | \`${{ steps.meta.outputs.artifact_name }}\` (workflow artifact, 14 days) |"
+            echo "| candidate SHA256SUMS | \`${{ steps.stage.outputs.candidate_sha256 }}\` |"
+            echo "| candidate files | ${{ steps.stage.outputs.file_count }} |"
+            echo "| unsigned asset bundle | \`${{ steps.meta.outputs.release_assets_unsigned }}\` (workflow artifact, 3 days; the signed copy is made in the protected sign job) |"
+            echo "| updater asset | \`${{ steps.package.outputs.asset_name }}\` (${{ steps.package.outputs.asset_size }} bytes) |"
+            echo "| feed | \`${{ steps.package.outputs.feed_name }}\` (sha256 \`${{ steps.package.outputs.feed_sha256 }}\`) |"
+            echo "| installed on any machine | **no** |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ------------------------------------------------------------------------
+  # 4. Signing. A job of its own, behind a protected environment, running only
+  #    the signing script from the DEFAULT BRANCH: it checks out none of the
+  #    built tree and runs no upstream code.
+  #
+  #    The Ed25519 private key is a secret of the protected environment
+  #    `onebot-release-signing` (required reviewers). It reaches the script
+  #    through the environment, is used in-process, and is never printed and
+  #    never written anywhere: sign-feed refuses to finish if the key ends up
+  #    in the release folder.
+  #
+  #    Without the secret there is no signature, so the build stays a CANDIDATE:
+  #    releaseChannel=draft is refused rather than producing a draft that no
+  #    installed app would accept.
+  # ------------------------------------------------------------------------
+  sign:
+    name: Sign the update asset · Ed25519 (protected)
+    needs: [preflight, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: onebot-release-signing
+    permissions:
+      contents: read
+    outputs:
+      signed: ${{ steps.sign.outputs.signed }}
+      signature: ${{ steps.sign.outputs.signature }}
+      signed_artifact: ${{ steps.meta.outputs.signed_artifact }}
+    steps:
+      - name: Check out the signing script from the default branch only
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github/onebot
+          fetch-depth: 1
+          persist-credentials: false
+          path: trusted
+
+      - name: Download the unsigned asset bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.build.outputs.release_assets_unsigned }}
+          path: assets
+
+      - name: Sign the zip's raw SHA-512 digest
+        id: sign
+        shell: bash
+        env:
+          # The key reaches the script through the environment only: never on a
+          # command line, never in a file, never in the log.
+          ALMA_UPDATE_SIGNING_KEY: ${{ secrets.ALMA_UPDATE_SIGNING_KEY }}
+          ALMA_UPDATE_PUBKEY: ${{ needs.preflight.outputs.public_key }}
+          RELEASE_CHANNEL: ${{ needs.preflight.outputs.release_channel }}
+          PATCH_VERSION: ${{ needs.verify.outputs.patch_version }}
+          FEED_BASE: ${{ needs.preflight.outputs.feed_base }}
+        run: |
+          set -euo pipefail
+          echo "signing script: trusted/.github/onebot/release.mjs from the default branch"
+          sha256sum trusted/.github/onebot/release.mjs
+          if [ -z "${ALMA_UPDATE_SIGNING_KEY:-}" ]; then
+            if [ "$RELEASE_CHANNEL" = "draft" ]; then
+              echo "::error title=no signing key::releaseChannel=draft needs the secret ALMA_UPDATE_SIGNING_KEY in the protected environment onebot-release-signing. Without it a build is a CANDIDATE only."
+              exit 1
+            fi
+            echo "::warning title=candidate only::no ALMA_UPDATE_SIGNING_KEY: the asset stays unsigned and is a candidate only"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          node trusted/.github/onebot/release.mjs sign-feed \
+            --dir assets \
+            --feed latest.yml \
+            --key-env ALMA_UPDATE_SIGNING_KEY \
+            --public-key "$ALMA_UPDATE_PUBKEY" \
+            --github-output "$GITHUB_OUTPUT"
+          node trusted/.github/onebot/release.mjs verify-feed \
+            --dir assets \
+            --feed latest.yml \
+            --version "$PATCH_VERSION" \
+            --feed-url "$FEED_BASE" \
+            --public-key "$ALMA_UPDATE_PUBKEY"
+
+      - name: Name the signed artifact
+        id: meta
+        shell: bash
+        env:
+          PATCH_VERSION: ${{ needs.verify.outputs.patch_version }}
+          REPLAYED: ${{ needs.verify.outputs.replayed }}
+          UPSTREAM_TAG: ${{ needs.upstream.outputs.tag }}
+        run: |
+          set -euo pipefail
+          suffix=""
+          if [ "$REPLAYED" = "true" ]; then suffix="-on-${UPSTREAM_TAG}"; fi
+          echo "signed_artifact=onebot-release-assets-${PATCH_VERSION}${suffix}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the SIGNED release assets as their own workflow artifact
+        if: steps.sign.outputs.signed == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.meta.outputs.signed_artifact }}
+          path: assets
+          retention-days: 7
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------------
+  # 5. Draft Release. Separate job, so only this one holds contents: write.
+  #    It can create or refresh a DRAFT and nothing else.
+  # ------------------------------------------------------------------------
+  release-draft:
+    name: Draft Release (asset boundary)
+    needs: [preflight, upstream, verify, build, sign]
+    if: needs.preflight.outputs.release_channel == 'draft' && needs.sign.outputs.signed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      # The only repository code this job runs is the release script, taken
+      # from the default branch: this job holds contents: write, so it never
+      # executes anything from the ref that was built.
+      - name: Check out the release script from the default branch only
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github/onebot
+          fetch-depth: 1
+          persist-credentials: false
+          path: trusted
+
+      - name: Download the SIGNED release assets artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.sign.outputs.signed_artifact }}
+          path: release-assets
+
+      - name: Refuse to publish
+        env:
+          PUBLISH_DRAFT: ${{ inputs.publishDraft }}
+        run: |
+          set -euo pipefail
+          if [ "$PUBLISH_DRAFT" = "true" ]; then
+            echo "::error title=publish boundary::publishDraft=true is refused; publishing a draft is a human click on the Releases page"
+            exit 1
+          fi
+
+      # The exact bytes about to be attached are re-checked here: the zip's
+      # size and sha512 against latest.yml, its signature against the pinned
+      # key, the app-update.yml inside the zip against this feed. A draft that
+      # advertises a file it does not carry, or one no installed app would
+      # accept, must not be created.
+      - name: Re-verify the feed against the zip about to be attached
+        run: >-
+          node trusted/.github/onebot/release.mjs verify-feed
+          --dir release-assets
+          --feed latest.yml
+          --version "${{ needs.verify.outputs.patch_version }}"
+          --feed-url "${{ needs.preflight.outputs.feed_base }}"
+          --public-key "${{ needs.preflight.outputs.public_key }}"
+
+      # A published release is never overwritten: this workflow may only create
+      # or refresh a DRAFT. A version that is already out there needs a new fork
+      # release number, which is a reviewed change to the patch series.
+      - name: Refuse to overwrite a published release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.build.outputs.release_tag }}
+          VERSION: ${{ needs.verify.outputs.patch_version }}
+        run: |
+          set -euo pipefail
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 200 \
+            --json tagName,isDraft,isPrerelease > releases.json
+          node trusted/.github/onebot/release.mjs refuse-published \
+            --releases releases.json \
+            --tag "$TAG" \
+            --version "$VERSION"
+
+      - name: Create or refresh the DRAFT release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.build.outputs.release_tag }}
+          VERSION: ${{ needs.verify.outputs.patch_version }}
+          UPSTREAM_TAG: ${{ needs.upstream.outputs.tag }}
+          UPSTREAM_COMMIT: ${{ needs.upstream.outputs.commit }}
+          VERIFIED_TREE: ${{ needs.verify.outputs.tree }}
+          CANDIDATE_SHASUMS: ${{ needs.build.outputs.candidate_sha256 }}
+          ASSET_NAME: ${{ needs.build.outputs.asset_name }}
+          ASSET_SIZE: ${{ needs.build.outputs.asset_size }}
+          FEED_NAME: ${{ needs.build.outputs.feed_name }}
+          FEED_SHA256: ${{ needs.build.outputs.feed_sha256 }}
+          FEED_BASE: ${{ github.server_url }}/${{ github.repository }}/releases/latest/download
+        run: |
+          set -euo pipefail
+          notes="$(mktemp)"
+          cat > "$notes" <<EOF
+          ## OneBot fork candidate $VERSION
+
+          Built on official upstream \`$UPSTREAM_TAG\` (\`$UPSTREAM_COMMIT\`) with the pinned
+          OneBot patch series, verified tree \`$VERIFIED_TREE\`.
+
+          **This is a DRAFT.** Nothing has been published and nothing has been installed.
+
+          Gates that passed before the build started:
+          - 补丁源校验: the patch series re-derived from git matches the pinned manifest
+          - OneBot compatibility gate: static anchors + 22/22 named Go regression tests
+          - candidate \`SHA256SUMS.txt\` = \`$CANDIDATE_SHASUMS\`
+
+          ### The two updater files
+
+          | asset | what it is |
+          |---|---|
+          | \`$ASSET_NAME\` | the Windows x64 update zip: one top-level \`Alma/\` directory holding \`Alma.exe\`. $ASSET_SIZE bytes. |
+          | \`$FEED_NAME\` | the generic feed the native updater reads: \`version\`, \`product: alma-native-onebot\`, one \`files:\` entry with \`url\`/\`sha512\`/\`size\` of that zip and \`signature\` — the Ed25519 signature over the zip's raw SHA-512 digest, made with the fork's signing key and checked against the public key the app pins. sha256 \`$FEED_SHA256\`. |
+
+          The zip carries \`app-update.yml\` with \`source: fork\`, \`product: alma-native-onebot\`,
+          the feed base above and the pinned \`publicKey\`, so an installed copy reads this feed
+          and no other: the official feed's host is refused by the app, and an artifact without
+          a signature that verifies with that key is never unpacked.
+
+          The updater reads its feed from a base URL and resolves the feed's relative
+          \`url\` against it, so the two files above work unmodified under
+
+          \`$FEED_BASE/\`
+
+          (the feed is \`$FEED_NAME\`, the zip sits next to it). Nothing in the feed
+          names an account.
+
+          Two things to know before pointing an installed app at it:
+          - the version is a pre-release string (\`$VERSION\`), and a pre-release sorts
+            **below** the same version without one, so an app running \`0.4.3067\` is not
+            offered \`$VERSION\`; an app already on a OneBot build is;
+          - there is no \`.blockmap\` beside the zip, so the updater downloads the whole
+            file instead of a differential.
+
+          ### What a green run does not mean
+
+          A successful build is evidence that this official version plus this patch series
+          still compiles and that the OneBot behaviours still pass. It is **not** an
+          installation, and it is **not** a published release.
+
+          To ship it:
+          1. review the assets and \`BUILD-MANIFEST.json\`,
+          2. a human presses **Publish release** on this page,
+          3. a human runs the Alma OneBot updater on the target machine and confirms in
+             both the Alma dialog and the native confirmation dialog.
+
+          There is no installer among these assets, and nothing installs itself.
+          EOF
+
+          mapfile -t assets < <(find release-assets -type f -print | sort)
+          [ "${#assets[@]}" -gt 0 ] || { echo "::error::no candidate files to upload"; exit 1; }
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release $TAG already exists; refreshing it as a draft"
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --draft --title "OneBot fork $TAG (draft)" --notes-file "$notes"
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --draft \
+              --title "OneBot fork $TAG (draft)" \
+              --notes-file "$notes" \
+              --target "${{ github.sha }}" \
+              "${assets[@]}"
+          fi
+
+          echo "::notice title=draft only::release $TAG left as a DRAFT; a human must publish it"
+
+  # ------------------------------------------------------------------------
+  # 5. The sentence the whole workflow exists to say out loud.
+  # ------------------------------------------------------------------------
+  summary:
+    name: Summary · built is not installed
+    needs: [preflight, upstream, verify, build, sign, release-draft]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write the run summary
+        env:
+          RESULT_PREFLIGHT: ${{ needs.preflight.result }}
+          RESULT_UPSTREAM: ${{ needs.upstream.result }}
+          RESULT_VERIFY: ${{ needs.verify.result }}
+          RESULT_BUILD: ${{ needs.build.result }}
+          RESULT_SIGN: ${{ needs.sign.result }}
+          RESULT_DRAFT: ${{ needs.release-draft.result }}
+          CHANNEL: ${{ needs.preflight.outputs.release_channel }}
+          UPSTREAM_TAG: ${{ needs.upstream.outputs.tag }}
+          UPSTREAM_COMMIT: ${{ needs.upstream.outputs.commit }}
+          PATCH_VERSION: ${{ needs.verify.outputs.patch_version }}
+          ARTIFACT: ${{ needs.build.outputs.artifact_name }}
+          SIGNED: ${{ needs.sign.outputs.signed }}
+        run: |
+          {
+            echo "## OneBot fork candidate build"
+            echo ""
+            echo "| stage | result |"
+            echo "|---|---|"
+            echo "| preflight | $RESULT_PREFLIGHT |"
+            echo "| upstream probe | $RESULT_UPSTREAM |"
+            echo "| patch source + OneBot compat gate | $RESULT_VERIFY |"
+            echo "| Windows build | $RESULT_BUILD |"
+            echo "| signing (protected) | $RESULT_SIGN (signed=$SIGNED) |"
+            echo "| draft release | $RESULT_DRAFT |"
+            echo ""
+            echo "- official baseline: \`${UPSTREAM_TAG:-n/a}\` = \`${UPSTREAM_COMMIT:-n/a}\`"
+            echo "- patch version: \`${PATCH_VERSION:-n/a}\`"
+            echo "- channel: \`${CHANNEL:-n/a}\`"
+            echo "- artifact: \`${ARTIFACT:-none}\`"
+            echo ""
+            echo "> ### Building is not installing"
+            echo ">"
+            echo "> A green run proves the selected official version plus the pinned patch"
+            echo "> series still builds and the OneBot behaviours still pass."
+            echo ">"
+            echo "> It installs **nothing**, on **no** machine, and it publishes **nothing**."
+            echo "> Publishing a draft and updating a running Alma are separate human steps."
+          } >> "$GITHUB_STEP_SUMMARY"
