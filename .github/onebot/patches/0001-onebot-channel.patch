@@ -7764,28 +7764,18 @@ index 0000000000000000000000000000000000000000..a4d1962a71b93751a4f396292094b8a7
 +	return true
 +}
 diff --git a/server-go/internal/server/server.go b/server-go/internal/server/server.go
-index 5a021ea8e1561709c46e673ed308d9a38dc2f7dc..203e4849bbbb352f98c65929765e75d285f323f5 100644
+index 9aaf20ba4..fdcc0a530 100644
 --- a/server-go/internal/server/server.go
 +++ b/server-go/internal/server/server.go
-@@ -110,6 +110,7 @@ import (
- 	"github.com/yetone/alma/server-go/internal/nettunnel"
- 	"github.com/yetone/alma/server-go/internal/nodebridge"
+@@ -112,2 +112,3 @@ import (
  	"github.com/yetone/alma/server-go/internal/nodechild"
 +	"github.com/yetone/alma/server-go/internal/onebot"
- 	"github.com/yetone/alma/server-go/internal/people"
- 	"github.com/yetone/alma/server-go/internal/persona"
- 	"github.com/yetone/alma/server-go/internal/personal"
-@@ -258,6 +259,7 @@ type Server struct {
- 	WeixinBrain   *weixinbridge.Service           // the WeChat bot's WeixinBridge, unless ALMA_NODE_WEIXIN=1
- 	Raft          *raftbridge.Service             // the raft.build agent's RaftBridge (G284), unless ALMA_NODE_RAFT_BOT=1
+ 	"github.com/yetone/alma/server-go/internal/ownports"
+@@ -261,2 +262,3 @@ type Server struct {
  	Dingtalk      *dingtalk.Service               // the DingTalk robot (yetone/alma-releases#960): Go's alone
 +	Onebot        *onebot.Service                 // the OneBot v11 channel: Go's alone
  	Crystal       *crystal.Service                // 结晶 routes and turn-end extractor (B21)
- 	Briefs        *threadbriefs.Service           // the brief pipeline (B85)
- 	Activity      *activity.Service               // the activity-recorder routes (B34, B87a)
-@@ -1863,6 +1865,18 @@ func New(cfg Config) *Server {
- 		Logf:     log.Printf,
- 	})
+@@ -1872,2 +1874,14 @@ func New(cfg Config) *Server {
  	s.Dingtalk.Register(r)
 +	// The OneBot v11 channel (a forward-WebSocket client to an
 +	// implementation such as llbot). Node has none, so its routes always
@@ -7800,11 +7790,7 @@ index 5a021ea8e1561709c46e673ed308d9a38dc2f7dc..203e4849bbbb352f98c65929765e75d2
 +	})
 +	s.Onebot.Register(r)
  	{
- 		prev := s.Settings.AfterWrite
- 		s.Settings.AfterWrite = func(previous, current *jsonx.Object) {
-@@ -1870,9 +1884,10 @@ func New(cfg Config) *Server {
- 				prev(previous, current)
- 			}
+@@ -1879,5 +1893,6 @@ func New(cfg Config) *Server {
  			s.Dingtalk.SettingsWritten(previous, current)
 +			s.Onebot.SettingsWritten(previous, current)
  		}
@@ -7812,11 +7798,7 @@ index 5a021ea8e1561709c46e673ed308d9a38dc2f7dc..203e4849bbbb352f98c65929765e75d2
 -	(&chatsend.Service{DB: s.DB, Send: s.Bridge.ChatSend, NodeUp: func() bool { return s.Child.Addr() != "" }, Weixin: s.chatSendWeixin, Feishu: s.chatSendFeishu, Discord: s.chatSendDiscord, Telegram: s.chatSendTelegram, Dingtalk: s.Dingtalk.ChatSend}).Register(r) // B93
 +	(&chatsend.Service{DB: s.DB, Send: s.Bridge.ChatSend, NodeUp: func() bool { return s.Child.Addr() != "" }, Weixin: s.chatSendWeixin, Feishu: s.chatSendFeishu, Discord: s.chatSendDiscord, Telegram: s.chatSendTelegram, Dingtalk: s.Dingtalk.ChatSend, Onebot: s.Onebot.ChatSend}).Register(r) // B93
  	// G23: an idle lazy Node holds no send_voice callback (it runs no turn), so
- 	// its op would answer {}; kill switch ALMA_NODE_GEN_LAZY_VOICESEND=1.
- 	(&voicesend.Service{DB: s.DB, Pending: s.pendingSendVoice, NodeUp: func() bool { return s.Child.Addr() != "" || s.idleFor("VOICESEND") }}).Register(r) // B97
-@@ -1914,7 +1929,17 @@ func New(cfg Config) *Server {
- 		})
- 		if s.FeishuBrain.BotInGo() {
+@@ -1923,3 +1938,13 @@ func New(cfg Config) *Server {
  			feishuSvc.Local = s.FeishuBrain
 -			s.Settings.AfterWrite = s.FeishuBrain.SettingsWritten
 +			// Chained like every other AfterWrite wrapper: a bare
@@ -7831,19 +7813,11 @@ index 5a021ea8e1561709c46e673ed308d9a38dc2f7dc..203e4849bbbb352f98c65929765e75d2
 +				s.FeishuBrain.SettingsWritten(previous, current)
 +			}
  		}
- 	}
- 	if s.DiscordBrain != nil && s.DiscordBrain.BotInGo() {
-@@ -2346,6 +2371,7 @@ func New(cfg Config) *Server {
- 				ops.Weixin = s.WeixinBrain.CronSend
- 			}
+@@ -2373,2 +2398,3 @@ func New(cfg Config) *Server {
  			ops.Dingtalk = s.Dingtalk.CronSend // #960: Go's alone
 +			ops.Onebot = s.Onebot.CronSend     // the OneBot channel: Go's alone
  			ops.Feishu = s.cronSendFeishu
- 			if ths.Reindex != nil && s.Threads != nil {
- 				// G10b: a routine's reply is written, indexed and broadcast here.
-@@ -2901,6 +2927,11 @@ func (s *Server) Run(ctx context.Context) error {
- 			s.Dingtalk.Boot()
- 		}
+@@ -2946,2 +2972,7 @@ func (s *Server) Run(ctx context.Context) error {
  	}()
 +	go func() { // the OneBot channel, when it is set up
 +		if s.goReady(ctx) == nil {
@@ -7851,18 +7825,12 @@ index 5a021ea8e1561709c46e673ed308d9a38dc2f7dc..203e4849bbbb352f98c65929765e75d2
 +		}
 +	}()
  	if s.raftGo() {
- 		go func() { // G284: the boot's initializeRaftBot
- 			if s.goReady(ctx) == nil {
-@@ -3071,6 +3102,9 @@ func (s *Server) stopServices(budget time.Duration) {
- 	if s.Dingtalk != nil {
- 		stop("dingtalk", s.Dingtalk.Close)
+@@ -3116,2 +3147,5 @@ func (s *Server) stopServices(budget time.Duration) {
  	}
 +	if s.Onebot != nil {
 +		stop("onebot", s.Onebot.Close)
 +	}
  	if s.Chrome != nil {
- 		stop("chrome", s.Chrome.Close)
- 	}
 diff --git a/server-go/internal/threads/entry.go b/server-go/internal/threads/entry.go
 index 5c134637d63d2323c59b88a383371f5c825fa79e..b050989b410edb58304ac7a915d944f278c461ed 100644
 --- a/server-go/internal/threads/entry.go
