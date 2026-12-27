@@ -1,26 +1,31 @@
 name: OneBot fork · candidate build
 
-# Candidate build for the OneBot fork: scheduled auto-tracking + manual dispatch.
+# Build and release for the OneBot fork: scheduled auto-tracking + manual dispatch.
 #
 # Triggers
 #   * schedule: every day at 06:00 and 18:00 Asia/Shanghai (UTC 22:00 / 10:00).
 #     A scheduled run takes NO inputs: it always resolves the numerically latest
 #     stable vX.Y.Z tag of the official repository, locks that tag's peeled sha
-#     for the whole run, and is CANDIDATE ONLY (releaseChannel is forced to
-#     candidate; sign and release-draft refuse to run for it).
+#     for the whole run, and — only after every gate passed — signs the Windows
+#     update asset and publishes it as the repository's latest Release (the
+#     feed under /releases/latest/download/ is what installed apps read).
 #   * workflow_dispatch: a human picks upstreamRef ("latest" or a pinned tag
-#     such as v0.4.3123) and releaseChannel (candidate, or draft to leave a
-#     DRAFT Release a human still has to publish).
+#     such as v0.4.3124) and releaseChannel:
+#       candidate = workflow artifact only, never signed;
+#       draft     = signed DRAFT Release a human still has to publish;
+#       stable    = signed and published as the latest Release (same path a
+#                   scheduled run takes).
 #
 # What this workflow is allowed to do
 #   * pick one official upstream commit (upstreamRef -> a tag -> one peeled sha),
 #     and on a scheduled run re-resolve "latest" from yetone/alma on every run,
 #   * skip a SCHEDULED run only when an earlier successful run of this workflow
 #     in this repository, at the same fork sha (github.sha) and the same
-#     upstream immutable sha, already has an unexpired candidate artifact.
+#     upstream immutable sha, already has an unexpired candidate artifact AND a
+#     published release for the version derived from the resolved baseline.
 #     Manual runs are never skipped; a failed run, an expired or missing
-#     candidate, a different fork/upstream sha or a lookup error means the
-#     build runs again (dedup never turns a retry into a skip),
+#     candidate, a different fork/upstream sha, no published release yet or a
+#     lookup error means the build runs again (dedup never turns a retry into a skip),
 #   * prove the OneBot patch series on top of it is the series that was reviewed,
 #   * prove the OneBot compatibility gate still passes: static anchors, the 22
 #     named tests, and the FULL internal/onebot Go suite (incl. mandatory
@@ -29,17 +34,28 @@ name: OneBot fork · candidate build
 #   * prove the cloud-updater and desktop update-button regressions on Windows
 #     (desktop button + refused fork feed + the nupdate TestFork* series),
 #   * build on Windows and leave a CANDIDATE artifact,
-#   * and, on a MANUAL run with releaseChannel=draft, leave a DRAFT Release a
-#     human still has to publish.
+#   * sign the update asset in its own clean job (protected environment
+#     onebot-release-signing, branch-restricted to the default branch) for the
+#     channels that ship: schedule (=stable), manual stable and manual draft,
+#   * publish a real Release as latest for schedule / manual stable only, from
+#     its own clean job that holds contents: write — and only after the
+#     signature, the pinned public key, the version and the anti-rollback /
+#     same-version gate were re-verified on the exact bytes attached.
 #
 # What it must never do — enforced by the guards below
 #   * start on a push or pull_request (no such trigger anywhere),
-#   * publish a Release (publishDraft=true is refused, the draft job never passes
-#     --latest and never edits the release out of draft, and only a manual draft
-#     run that passed the protected signing job can create a DRAFT),
-#   * let a scheduled run sign, draft or publish (schedule is candidate only),
-#   * install anything, on any machine (a green run ends at an artifact; installing
-#     is a separate human action through the Alma OneBot updater),
+#   * let publishDraft=true publish anything (it is refused),
+#   * let a `candidate` run sign, draft or publish; let a signed run of the
+#     `draft` channel publish (it only leaves a DRAFT a human still publishes),
+#   * sign or publish from anywhere but this repository's default branch, or
+#     for anything but schedule / explicit manual stable / manual draft,
+#   * run upstream code in a job that can see the signing key or holds
+#     contents: write (sign and release jobs check out only .github/onebot
+#     from the default branch and run release.mjs),
+#   * publish an older version than one already published, or a version that
+#     is already published (same version is never published twice),
+#   * install anything, on any machine (installing is a separate human action
+#     through the Alma OneBot updater),
 #   * build a tree that differs from the reviewed one.
 #
 # A green run means "this official version + this patch series still builds and the
@@ -69,15 +85,17 @@ on:
         type: string
       releaseChannel:
         description: >-
-          Where the build lands. candidate = workflow artifact only.
-          draft = workflow artifact plus a DRAFT GitHub Release (a human still has to
-          press "Publish release"; this workflow never does).
+          Where the build lands. candidate = workflow artifact only (never
+          signed). draft = signed DRAFT GitHub Release (a human still has to
+          press "Publish release"). stable = signed and published as the
+          repository's latest Release, the same way a scheduled run publishes.
         required: true
         default: candidate
         type: choice
         options:
           - candidate
           - draft
+          - stable
       publishDraft:
         description: >-
           Latch, not a switch. Publishing a draft is a human click on the GitHub
@@ -124,6 +142,8 @@ jobs:
           RELEASE_CHANNEL: ${{ inputs.releaseChannel }}
           PUBLISH_DRAFT: ${{ inputs.publishDraft }}
           THIS_REPO: ${{ github.repository }}
+          THIS_REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           SERVER_URL: ${{ github.server_url }}
           ALMA_UPDATE_PUBKEY: ${{ vars.ALMA_UPDATE_PUBKEY }}
         run: |
@@ -132,10 +152,11 @@ jobs:
 
           # 1) Only two triggers may run this workflow:
           #    - workflow_dispatch: a human pressing "Run workflow" (pinned tag
-          #      or "latest"; candidate or draft);
+          #      or "latest"; candidate, draft or stable);
           #    - schedule: the daily 06:00 / 18:00 Asia/Shanghai auto-tracking
           #      run. A scheduled run takes NO inputs, always builds the latest
-          #      stable tag, and is CANDIDATE ONLY.
+          #      stable tag, and is STABLE: after every gate passed it signs
+          #      and publishes the latest Release feed.
           #    Any other event, or an unexpected cron, is refused here.
           trigger="manual"
           case "$EVENT_NAME" in
@@ -153,8 +174,8 @@ jobs:
               [ "${PUBLISH_DRAFT:-false}" != "true" ] \
                 || die "publishDraft=true is refused"
               UPSTREAM_REF="latest"
-              RELEASE_CHANNEL="candidate"
-              echo "trigger: schedule -> upstreamRef=latest, releaseChannel=candidate (candidate only)"
+              RELEASE_CHANNEL="stable"
+              echo "trigger: schedule -> upstreamRef=latest, releaseChannel=stable (auto sign + publish latest)"
               ;;
             *) die "only workflow_dispatch (manual) and the 06:00/18:00 Asia/Shanghai schedule may run this workflow; got '$EVENT_NAME'" ;;
           esac
@@ -184,16 +205,20 @@ jobs:
             die "upstreamRef must be 'latest' or a stable tag like v0.4.3123; got '$UPSTREAM_REF'"
           fi
 
-          # 5) Both channels are non-publishing; they differ only in where the
-          #    build lands (workflow artifact vs workflow artifact + draft release).
-          #    A scheduled run is candidate only: draft needs a human.
+          # 5) Channels: candidate = workflow artifact only (never signed);
+          #    draft = signed DRAFT release (manual only); stable = signed and
+          #    published as the latest Release (schedule or explicit manual).
+          #    Signing/publishing is limited to THIS repository's trusted
+          #    default branch; any other ref may only build a candidate.
           case "$RELEASE_CHANNEL" in
             candidate) ;;
-            draft)
-              [ "$trigger" = "manual" ] \
-                || die "releaseChannel=draft is refused on a scheduled run: scheduled runs are candidate only"
+            draft|stable)
+              [ "$THIS_REPO" = "BAXUIE/alma" ] \
+                || die "releaseChannel=$RELEASE_CHANNEL is only allowed in BAXUIE/alma; got '$THIS_REPO'"
+              [ "$THIS_REF" = "refs/heads/${DEFAULT_BRANCH:-}" ] \
+                || die "releaseChannel=$RELEASE_CHANNEL needs the trusted default branch refs/heads/${DEFAULT_BRANCH:-}; got '$THIS_REF'"
               ;;
-            *) die "releaseChannel must be 'candidate' or 'draft'; got '$RELEASE_CHANNEL'" ;;
+            *) die "releaseChannel must be 'candidate', 'draft' or 'stable'; got '$RELEASE_CHANNEL'" ;;
           esac
 
           # 6) The pinned Ed25519 public key is a repository VARIABLE: it is not
@@ -312,10 +337,15 @@ jobs:
   #       same repo · same workflow (this file) · same fork sha (github.sha) ·
   #       same upstream immutable sha (the peeled commit from the upstream job),
   #     and that run already produced a candidate artifact that is still valid
-  #     (not expired, BUILD-MANIFEST.json upstream.commit == this upstream sha).
+  #     (not expired, BUILD-MANIFEST.json upstream.commit == this upstream sha),
+  #     AND the version derived from that upstream tag is actually PUBLISHED
+  #     (a non-draft release exists for v<base>-onebot.N): a candidate that was
+  #     never signed/published does not make a scheduled run redundant —
+  #     signing and publishing the latest feed is exactly what a schedule is for.
   #     Manual runs are never deduplicated. A failed run, an expired or
-  #     missing artifact, a different fork/upstream sha, or a lookup error all
-  #     mean "do not skip" so the build retries.
+  #     missing artifact, a different fork/upstream sha, no published release
+  #     yet, or a lookup error all mean "do not skip" so the build retries
+  #     (and a failed sign/publish run is retried at the next trigger).
   #
   #     This job is the only place with actions: read (read-only) — to list
   #     runs/artifacts and download the candidate manifest. No write scope is
@@ -344,6 +374,7 @@ jobs:
           THIS_RUN_ID: ${{ github.run_id }}
           FORK_SHA: ${{ github.sha }}
           UPSTREAM_SHA: ${{ needs.upstream.outputs.commit }}
+          UPSTREAM_TAG: ${{ needs.upstream.outputs.tag }}
           WORKFLOW_FILE: onebot-release.yml
         run: |
           set -euo pipefail
@@ -368,6 +399,16 @@ jobs:
 
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
+
+          # 0) Published releases (non-draft). A candidate artifact alone does
+          #    not make a scheduled run redundant: the version for this upstream
+          #    tag must actually be published. A lookup error never skips.
+          rel_ok=false
+          if gh release list --repo "$THIS_REPO" --limit 200 --json tagName,isDraft > "$tmp/releases.json" 2> "$tmp/rel.err"; then
+            rel_ok=true
+          else
+            echo "::warning title=dedup::could not list releases; not skipping: $(tail -c 300 "$tmp/rel.err" | tr '\n' ' ')"
+          fi
 
           # 1) Successful runs of THIS workflow in THIS repo at THIS fork sha
           #    (the API filters by workflow file and head_sha; the loop below
@@ -439,10 +480,32 @@ jobs:
           PY
           )"
               if [ "$upstream" = "$UPSTREAM_SHA" ]; then
-                skip=true
-                prior="$run_id"
-                reason="existing successful, unexpired candidate: run $run_id, artifact $art_name, expires $expires_at, fork $FORK_SHA, upstream $UPSTREAM_SHA"
-                break 2
+                # 4) ... and the version derived from this upstream tag is
+                #    already PUBLISHED (a non-draft release v<base>-onebot.N).
+                #    v0.4.3124 -> ^v?0\.4\.3124-onebot\.[0-9]+$ (legacy tags
+                #    with a -on-v<tag> suffix are accepted too).
+                published=false
+                if [ "$rel_ok" = "true" ]; then
+                  python3 - "$tmp/releases.json" "$UPSTREAM_TAG" <<'PY' && published=true || true
+          import json, re, sys
+          try:
+              rels = json.load(open(sys.argv[1], encoding="utf-8"))
+          except Exception:
+              sys.exit(1)
+          tags = [str(r.get("tagName") or "") for r in rels if isinstance(r, dict) and r.get("isDraft") is not True]
+          tag = sys.argv[2] if len(sys.argv) > 2 else ""
+          base = tag[1:] if tag.startswith("v") else tag
+          pat = re.compile(r"^v?" + re.escape(base) + r"-onebot\.[0-9]+(?:-on-v.*)?$")
+          sys.exit(0 if any(pat.match(t) for t in tags) else 1)
+          PY
+                fi
+                if [ "$published" = "true" ]; then
+                  skip=true
+                  prior="$run_id"
+                  reason="existing successful, unexpired candidate and a published release for $UPSTREAM_TAG: run $run_id, artifact $art_name, expires $expires_at, fork $FORK_SHA, upstream $UPSTREAM_SHA"
+                  break 2
+                fi
+                reason="candidate from run $run_id matches upstream $UPSTREAM_SHA but no published release exists for $UPSTREAM_TAG yet: sign + publish must run again"
               fi
             done < "$tmp/arts.tsv"
           done < "$tmp/runs.top.tsv"
@@ -831,7 +894,7 @@ jobs:
           if [ "$REPLAYED" = "true" ]; then suffix="-on-${UPSTREAM_TAG}"; fi
           echo "artifact_name=onebot-candidate-${PATCH_VERSION}${suffix}" >> "$GITHUB_OUTPUT"
           echo "release_assets_unsigned=onebot-assets-unsigned-${PATCH_VERSION}${suffix}" >> "$GITHUB_OUTPUT"
-          echo "release_tag=${PATCH_VERSION}${suffix}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=v${PATCH_VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Install dependencies
         working-directory: onebot-tree
@@ -966,26 +1029,29 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   # ------------------------------------------------------------------------
-  # 4. Signing. A job of its own, behind a protected environment, running only
-  #    the signing script from the DEFAULT BRANCH: it checks out none of the
-  #    built tree and runs no upstream code.
+  # 4. Signing. A job of its own, behind the protected environment
+  #    `onebot-release-signing` (deployment branch policy: default branch
+  #    `onebot/v1` only; no human approval gate — the schedule has to sign
+  #    unattended), running only the signing script from the DEFAULT BRANCH: it
+  #    checks out none of the built tree and runs no upstream code.
   #
-  #    MANUAL DRAFT RUNS ONLY: the condition below requires workflow_dispatch
-  #    and releaseChannel=draft. A scheduled run is candidate only and can
-  #    never reach this job (and so can never sign, draft or publish).
+  #    WHICH RUNS MAY SIGN: this repository (BAXUIE/alma), the trusted default
+  #    branch ref, and only the channels that ship — `schedule` (channel
+  #    stable), explicit manual `stable`, or explicit manual `draft`.
+  #    `candidate` never signs, and no other ref or repository can reach it.
   #
-  #    The Ed25519 private key is a secret of the protected environment
-  #    `onebot-release-signing` (required reviewers). It reaches the script
-  #    through the environment, is used in-process, and is never printed and
-  #    never written anywhere: sign-feed refuses to finish if the key ends up
-  #    in the release folder.
+  #    The Ed25519 private key is a secret of that environment. It reaches the
+  #    script through the environment, is used in-process, and is never printed
+  #    and never written anywhere: sign-feed refuses to finish if the key ends
+  #    up in the release folder. Only the `Sign the zip's raw SHA-512 digest`
+  #    step references it (from that step's own env block, nowhere else).
   #
-  #    Without the secret there is no signature, so the build stays a CANDIDATE:
-  #    releaseChannel=draft is refused rather than producing a draft that no
-  #    installed app would accept.
+  #    Without the secret there is no signature: an explicit manual draft is
+  #    refused, and a schedule / manual stable run fails instead of silently
+  #    leaving a candidate (nothing is published).
   # ------------------------------------------------------------------------
   sign:
-    if: github.event_name == 'workflow_dispatch' && needs.preflight.outputs.release_channel == 'draft' && github.ref_name == github.event.repository.default_branch
+    if: github.repository == 'BAXUIE/alma' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'schedule' || needs.preflight.outputs.release_channel == 'stable' || needs.preflight.outputs.release_channel == 'draft')
     name: Sign the update asset · Ed25519 (protected)
     needs: [preflight, build]
     runs-on: ubuntu-latest
@@ -1029,8 +1095,8 @@ jobs:
           echo "signing script: trusted/.github/onebot/release.mjs from the default branch"
           sha256sum trusted/.github/onebot/release.mjs
           if [ -z "${ALMA_UPDATE_SIGNING_KEY:-}" ]; then
-            if [ "$RELEASE_CHANNEL" = "draft" ]; then
-              echo "::error title=no signing key::releaseChannel=draft needs the secret ALMA_UPDATE_SIGNING_KEY in the protected environment onebot-release-signing. Without it a build is a CANDIDATE only."
+            if [ "$RELEASE_CHANNEL" != "candidate" ]; then
+              echo "::error title=no signing key::releaseChannel=$RELEASE_CHANNEL needs the secret ALMA_UPDATE_SIGNING_KEY in the protected environment onebot-release-signing. Without it nothing is signed or published."
               exit 1
             fi
             echo "::warning title=candidate only::no ALMA_UPDATE_SIGNING_KEY: the asset stays unsigned and is a candidate only"
@@ -1073,10 +1139,11 @@ jobs:
           if-no-files-found: error
 
   # ------------------------------------------------------------------------
-  # 5. Draft Release. Separate job, so only this one holds contents: write.
-  #    It can create or refresh a DRAFT and nothing else. Manual draft runs
-  #    only (workflow_dispatch + draft + signed); a scheduled run never
-  #    reaches it, and an unsigned build is never drafted or published.
+  # 5. Draft Release. Separate job holding contents: write (like release-stable,
+  #    and never the signing key). It can create or refresh a DRAFT and nothing
+  #    else. Manual draft runs only (workflow_dispatch + draft + signed); a
+  #    scheduled run never reaches it, and an unsigned build is never drafted
+  #    or published.
   # ------------------------------------------------------------------------
   release-draft:
     name: Draft Release (asset boundary)
@@ -1240,14 +1307,200 @@ jobs:
           echo "::notice title=draft only::release $TAG left as a DRAFT; a human must publish it"
 
   # ------------------------------------------------------------------------
+  # 5b. Stable Release. Separate, clean job that holds contents: write and never
+  #     sees the signing key: it checks out only the release script from the
+  #     default branch, downloads the SIGNED asset artifact, re-verifies the
+  #     exact bytes it is about to attach (signature against the pinned public
+  #     key, feed URL/product/version, app-update.yml inside the zip), then
+  #     refuses anything that would roll the latest feed back or duplicate a
+  #     version that is already published, and only then publishes as latest.
+  #
+  #     Runs only for the stable channel — a scheduled run (channel=stable) or
+  #     an explicit manual `stable` run on this repository's default branch.
+  #     Manual `candidate` and `draft` runs never reach it.
+  #
+  #     A failure of any earlier stage, or of the gates here, publishes
+  #     nothing: the previously published Release stays the latest feed, and
+  #     because a failed run is never counted by dedup the next trigger retries.
+  # ------------------------------------------------------------------------
+  release-stable:
+    name: Publish stable release (latest feed)
+    needs: [preflight, upstream, verify, build, sign]
+    if: github.repository == 'BAXUIE/alma' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && needs.preflight.outputs.release_channel == 'stable' && needs.sign.outputs.signed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    outputs:
+      already_published: ${{ steps.gate.outputs.already_published }}
+    steps:
+      - name: Check out the release script from the default branch only
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github/onebot
+          fetch-depth: 1
+          persist-credentials: false
+          path: trusted
+
+      - name: Download the SIGNED release assets artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.sign.outputs.signed_artifact }}
+          path: release-assets
+
+      # The exact bytes about to be published are re-checked here: the zip's
+      # size and sha512 against latest.yml, its Ed25519 signature against the
+      # pinned public key, the app-update.yml inside the zip against this feed
+      # (source: fork, product, feed base, pinned key) and the version.
+      - name: Re-verify signature, public key, version and source of the bytes about to be published
+        run: >-
+          node trusted/.github/onebot/release.mjs verify-feed
+          --dir release-assets
+          --feed latest.yml
+          --version "${{ needs.verify.outputs.patch_version }}"
+          --feed-url "${{ needs.preflight.outputs.feed_base }}"
+          --public-key "${{ needs.preflight.outputs.public_key }}"
+
+      # Anti-rollback + same-version gate against what is already published:
+      #   * a published release with a HIGHER version -> refuse (never roll back),
+      #   * a published release with the SAME version -> already_published=true,
+      #     the publish step is skipped (same version is never published twice),
+      #   * otherwise -> publish.
+      - name: Anti-rollback + same-version gate against published releases
+        id: gate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.build.outputs.release_tag }}
+          VERSION: ${{ needs.verify.outputs.patch_version }}
+        run: |
+          set -euo pipefail
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 200 \
+            --json tagName,isDraft,isPrerelease > releases.json
+          node trusted/.github/onebot/release.mjs verify-stable \
+            --releases releases.json \
+            --tag "$TAG" \
+            --version "$VERSION" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Publish the release as the latest Release (latest feed)
+        if: steps.gate.outputs.already_published != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.build.outputs.release_tag }}
+          VERSION: ${{ needs.verify.outputs.patch_version }}
+          UPSTREAM_TAG: ${{ needs.upstream.outputs.tag }}
+          UPSTREAM_COMMIT: ${{ needs.upstream.outputs.commit }}
+          VERIFIED_TREE: ${{ needs.verify.outputs.tree }}
+          CANDIDATE_SHASUMS: ${{ needs.build.outputs.candidate_sha256 }}
+          ASSET_NAME: ${{ needs.build.outputs.asset_name }}
+          ASSET_SIZE: ${{ needs.build.outputs.asset_size }}
+          FEED_NAME: ${{ needs.build.outputs.feed_name }}
+          FEED_SHA256: ${{ needs.build.outputs.feed_sha256 }}
+          FEED_BASE: ${{ github.server_url }}/${{ github.repository }}/releases/latest/download
+        run: |
+          set -euo pipefail
+          notes="$(mktemp)"
+          cat > "$notes" <<EOF
+          ## OneBot fork release $VERSION
+
+          Built on official upstream \`$UPSTREAM_TAG\` (\`$UPSTREAM_COMMIT\`) with the pinned
+          OneBot patch series, verified tree \`$VERIFIED_TREE\`.
+
+          Signed and published after every gate passed (scheduled auto-tracking, or an
+          explicit manual stable run). The assets are the signed Windows x64 updater zip
+          and the generic \`latest.yml\` feed that \`$FEED_BASE/latest.yml\` serves.
+
+          Gates that passed before the build started:
+          - 补丁源校验: the patch series re-derived from git matches the pinned manifest
+          - OneBot compatibility gate: static anchors + 22/22 named Go regression tests + the full internal/onebot Go suite
+          - web guard gate (official anti-self-access): TestWebGuardCases + TestWebGuardLooksAtTheConnection PASS
+          - cloud-updater / desktop button regressions (Windows): desktop update button + refused fork feed (3/3) + nupdate TestFork* series
+          - candidate \`SHA256SUMS.txt\` = \`$CANDIDATE_SHASUMS\`
+
+          | asset | what it is |
+          |---|---|
+          | \`$ASSET_NAME\` | the Windows x64 update zip: one top-level \`Alma/\` directory holding \`Alma.exe\`. $ASSET_SIZE bytes. |
+          | \`$FEED_NAME\` | the generic feed the native updater reads: \`version\`, \`product: alma-native-onebot\`, one \`files:\` entry with \`url\`/\`sha512\`/\`size\` of that zip and \`signature\` — the Ed25519 signature over the zip's raw SHA-512 digest. sha256 \`$FEED_SHA256\`. |
+
+          The feed is served under \`$FEED_BASE/\` (the zip sits next to it). An
+          installed app updates only when the signature verifies with the public key it
+          pins, the version is newer than its own, and the artifact carries OneBot.
+
+          Installing is still a separate human action: the updater asks for confirmation
+          in the Alma dialog and in the native dialog. There is no installer here, and
+          nothing installs itself.
+          EOF
+
+          mapfile -t assets < <(find release-assets -type f -print | sort)
+          [ "${#assets[@]}" -gt 0 ] || { echo "::error::no release assets to publish"; exit 1; }
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "draft release $TAG exists; refreshing its assets and publishing it as latest"
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "OneBot fork $VERSION" --notes-file "$notes"
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --latest \
+              --title "OneBot fork $VERSION" \
+              --notes-file "$notes" \
+              --target "${{ github.sha }}" \
+              "${assets[@]}"
+          fi
+          echo "::notice title=stable released::release $TAG published as the latest Release; the latest feed now serves $FEED_NAME"
+
+      - name: Verify the published latest feed serves these exact bytes
+        if: steps.gate.outputs.already_published != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.build.outputs.release_tag }}
+          VERSION: ${{ needs.verify.outputs.patch_version }}
+        run: |
+          set -euo pipefail
+          die() { echo "::error title=latest feed verification::$1"; exit 1; }
+
+          # 1) GitHub must report this release as the latest, published, non-prerelease one.
+          latest_ok=false
+          for i in $(seq 1 20); do
+            if gh api "repos/$GITHUB_REPOSITORY/releases/latest" > latest.json 2>/dev/null; then
+              if node -e '
+                const r = JSON.parse(require("fs").readFileSync("latest.json","utf8"));
+                const ok = r.tag_name === process.env.TAG && r.draft !== true && r.prerelease !== true && String(r.name || "").includes(process.env.VERSION);
+                process.exit(ok ? 0 : 1);
+              '; then latest_ok=true; break; fi
+            fi
+            sleep 3
+          done
+          [ "$latest_ok" = "true" ] || die "repos/$GITHUB_REPOSITORY/releases/latest is not $TAG (published, non-prerelease) after retries"
+
+          # 2) ... and the feed URL an installed app reads must serve the exact latest.yml
+          #    that was signed (byte-for-byte, same sha256).
+          feed_url="https://github.com/$GITHUB_REPOSITORY/releases/latest/download/latest.yml"
+          want="$(sha256sum release-assets/latest.yml | awk '{print $1}')"
+          got_ok=false
+          for i in $(seq 1 20); do
+            if curl -fsSL --max-time 30 "$feed_url" -o latest.downloaded.yml 2>/dev/null; then
+              if [ "$(sha256sum latest.downloaded.yml | awk '{print $1}')" = "$want" ]; then got_ok=true; break; fi
+            fi
+            sleep 3
+          done
+          [ "$got_ok" = "true" ] || die "$feed_url does not serve the signed latest.yml (sha256 $want) after retries"
+          echo "latest feed verified: $feed_url == release-assets/latest.yml (sha256 $want), version $VERSION"
+
+  # ------------------------------------------------------------------------
   # 6. The sentence the whole workflow exists to say out loud.
-  #    Always runs: on a red run it names the failed stage and says that
-  #    nothing was uploaded, signed, drafted or published; on a green run it
-  #    says what was built and that nothing was published or installed.
+  #    Always runs: on a red run it names the failed stage and says what was
+  #    (not) uploaded, signed, drafted or published; on a green run it says
+  #    what was built and where it landed — and that nothing was installed.
   # ------------------------------------------------------------------------
   summary:
     name: Summary · built is not installed
-    needs: [preflight, upstream, dedup, verify, build, sign, release-draft]
+    needs: [preflight, upstream, dedup, verify, build, sign, release-draft, release-stable]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -1266,6 +1519,8 @@ jobs:
           RESULT_BUILD: ${{ needs.build.result }}
           RESULT_SIGN: ${{ needs.sign.result }}
           RESULT_DRAFT: ${{ needs.release-draft.result }}
+          RESULT_STABLE: ${{ needs.release-stable.result }}
+          ALREADY_PUBLISHED: ${{ needs.release-stable.outputs.already_published }}
           CHANNEL: ${{ needs.preflight.outputs.release_channel }}
           UPSTREAM_TAG: ${{ needs.upstream.outputs.tag }}
           UPSTREAM_COMMIT: ${{ needs.upstream.outputs.commit }}
@@ -1276,7 +1531,7 @@ jobs:
           set -euo pipefail
           trigger="${TRIGGER:-$EVENT_NAME}"
           {
-            echo "## OneBot fork candidate build"
+            echo "## OneBot fork build"
             echo ""
             echo "| item | value |"
             echo "|---|---|"
@@ -1290,16 +1545,19 @@ jobs:
             echo "|---|---|"
             echo "| preflight (trigger + inputs + publish boundary) | $RESULT_PREFLIGHT |"
             echo "| upstream probe (latest stable tag -> one sha) | $RESULT_UPSTREAM |"
-            echo "| dedup (scheduled only: same repo+workflow+fork sha+upstream sha, valid candidate) | $RESULT_DEDUP (skip=${DEDUP_SKIP:-false}) |"
+            echo "| dedup (scheduled only: same repo+workflow+fork sha+upstream sha, valid candidate AND published release) | $RESULT_DEDUP (skip=${DEDUP_SKIP:-false}) |"
             echo "| patch source + OneBot compat gate (22 named + full suite + web guard) | $RESULT_VERIFY |"
             echo "| Windows build + updater/button regressions | $RESULT_BUILD |"
-            echo "| signing (protected, manual draft only) | $RESULT_SIGN (signed=${SIGNED:-false}) |"
+            echo "| signing (protected env: schedule / manual stable / manual draft) | $RESULT_SIGN (signed=${SIGNED:-false}) |"
             echo "| draft release (manual draft only) | $RESULT_DRAFT |"
+            echo "| stable release (schedule / manual stable: verify, anti-rollback, publish as latest) | $RESULT_STABLE (already_published=${ALREADY_PUBLISHED:-false}) |"
             echo ""
 
             # A stage counts as blocking unless it succeeded or was skipped.
-            # sign + release-draft are only expected to run on a manual draft
-            # run; on a manual draft run they are required to succeed.
+            # The channel decides which sign/release stages are expected:
+            #   candidate -> signed by nobody, released by nobody
+            #   draft     -> sign + release-draft must succeed
+            #   stable    -> sign + release-stable must succeed (schedule is stable)
             blocked=""
             add_fail() {
               case "$2" in
@@ -1315,35 +1573,50 @@ jobs:
             if [ "${CHANNEL:-}" = "draft" ]; then
               [ "$RESULT_SIGN" = "success" ] || blocked="$blocked sign($RESULT_SIGN)"
               [ "$RESULT_DRAFT" = "success" ] || blocked="$blocked release-draft($RESULT_DRAFT)"
+              add_fail release-stable "$RESULT_STABLE"
+            elif [ "${CHANNEL:-}" = "stable" ]; then
+              [ "$RESULT_SIGN" = "success" ] || blocked="$blocked sign($RESULT_SIGN)"
+              [ "$RESULT_STABLE" = "success" ] || blocked="$blocked release-stable($RESULT_STABLE)"
+              add_fail release-draft "$RESULT_DRAFT"
             else
               add_fail sign "$RESULT_SIGN"
               add_fail release-draft "$RESULT_DRAFT"
+              add_fail release-stable "$RESULT_STABLE"
             fi
 
             if [ -n "$blocked" ]; then
-              echo "### BLOCKED — no candidate artifact, no release"
+              echo "### BLOCKED — nothing was published by this run"
               echo ""
               echo "- failed stage(s):\`$blocked\`"
               echo "- downstream stages were skipped because they need the failed stage"
-              echo "- nothing was uploaded, signed, drafted or published by this run"
-              echo "- open the failed job's log above, fix the cause, re-run"
+              echo "- nothing was uploaded, signed, drafted or published beyond the stages that succeeded above; the previously published Release stays the latest"
+              echo "- open the failed job's log above, fix the cause, re-run (a failed run is never skipped by dedup)"
             elif [ "${DEDUP_SKIP:-false}" = "true" ]; then
-              echo "### SKIPPED by dedup — an existing candidate is still valid"
+              echo "### SKIPPED by dedup — this version is already built and published"
               echo ""
-              echo "- scheduled run: an earlier successful run at the same fork sha and the same upstream immutable sha already has an unexpired candidate"
+              echo "- scheduled run: an earlier successful run at the same fork sha and the same upstream immutable sha already has an unexpired candidate, and a published release exists for this upstream version"
               echo "- dedup: ${DEDUP_REASON:-n/a}"
               echo "- prior run: #${DEDUP_PRIOR_RUN:-n/a}"
               echo "- nothing was rebuilt, uploaded, signed, drafted, published or installed by this run"
             else
-              echo "### Candidate built — nothing published, nothing installed"
-              echo ""
               if [ "${CHANNEL:-}" = "draft" ]; then
+                echo "### Candidate built and signed — DRAFT release only, nothing installed"
+                echo ""
                 echo "- manual draft run: signing and draft creation completed; the release is still a **DRAFT** and a human must publish it"
+              elif [ "${CHANNEL:-}" = "stable" ]; then
+                if [ "${ALREADY_PUBLISHED:-false}" = "true" ]; then
+                  echo "### Same version already published — no duplicate, nothing installed"
+                  echo ""
+                  echo "- a published release for this version already exists; this run did not publish it again"
+                else
+                  echo "### Stable release published — latest feed updated, nothing installed"
+                  echo ""
+                  echo "- signed and published as the repository's latest Release; /releases/latest/download/ now serves this version"
+                fi
               else
+                echo "### Candidate built — nothing published, nothing installed"
+                echo ""
                 echo "- candidate only: nothing was signed, no release was created, nothing was installed"
-              fi
-              if [ "$trigger" = "schedule" ]; then
-                echo "- scheduled run (06:00 / 18:00 Asia/Shanghai): candidate only by design; no draft, no publish, no install"
               fi
             fi
             echo ""
@@ -1352,6 +1625,6 @@ jobs:
             echo "> A green run proves the selected official version plus the pinned patch"
             echo "> series still builds and the OneBot behaviours still pass."
             echo ">"
-            echo "> It installs **nothing**, on **no** machine, and it publishes **nothing**."
-            echo "> Publishing a draft and updating a running Alma are separate human steps."
+            echo "> It installs **nothing**, on **no** machine."
+            echo "> A stable release is downloaded and installed only when a human confirms in the updater."
           } >> "$GITHUB_STEP_SUMMARY"

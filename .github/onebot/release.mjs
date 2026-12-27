@@ -60,7 +60,13 @@ subcommands
   package-windows --version <v> [--from <candidate dir>] [--out <release dir>]
                   [--channel latest] [--release-notes <file>] [--github-output <file>]
   verify-feed     [--dir <release dir>] [--feed <name>] [--version <v>]
+                  [--feed-url <url>] [--public-key <b64>] [--unsigned-ok]
                   [--github-output <file>]
+  sign-feed       --dir <dir> [--feed <name>] --key-env <ENV> --public-key <b64>
+                  [--github-output <file>]
+  verify-stable   --releases <file> --version <v> [--tag <tag>]
+                  [--github-output <file>]
+  refuse-published --releases <file> --tag <tag> [--version <v>]
 
 common options
   --repo <dir>    repository root (default: .)
@@ -1945,6 +1951,105 @@ function signFeed(argv) {
 }
 
 // --------------------------------------------------------------------------
+// Release versions — what a published release tag means
+//
+// Fork release tags look like v0.4.3124-onebot.6 (older drafts used
+// 0.4.3124-onebot.6-on-v0.4.3124): X.Y.Z is the official baseline and
+// -onebot.N the fork release number. Two releases are ordered by (X, Y, Z, N)
+// numerically, so 0.4.3124-onebot.6 > 0.4.3123-onebot.6 and .7 > .6.
+// --------------------------------------------------------------------------
+function releaseVersionKey(text) {
+  const t = String(text ?? '').trim().replace(/^v/, '');
+  const m = /^(\d+)\.(\d+)\.(\d+)(?:-onebot\.(\d+))?(?:-on-v\d+\.\d+\.\d+)?$/.exec(t);
+  if (!m) return null;
+  return {
+    raw: `${m[1]}.${m[2]}.${m[3]}${m[4] === undefined ? '' : `-onebot.${m[4]}`}`,
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3]),
+    n: m[4] === undefined ? -1 : Number(m[4]),
+  };
+}
+
+function compareReleaseVersions(a, b) {
+  for (const k of ['major', 'minor', 'patch', 'n']) {
+    if (a[k] !== b[k]) return a[k] < b[k] ? -1 : 1;
+  }
+  return 0;
+}
+
+function readReleaseList(file) {
+  if (!file || !fs.existsSync(file)) {
+    fail(`${file ?? 'releases.json'} is missing: pass the output of \`gh release list --json tagName,isDraft,isPrerelease\``);
+  }
+  let list;
+  try {
+    list = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (err) {
+    fail(`${file} is not the JSON array \`gh release list --json\` writes: ${err.message}`);
+  }
+  if (!Array.isArray(list)) fail(`${file} is not a JSON array of releases`);
+  return list;
+}
+
+// --------------------------------------------------------------------------
+// verify-stable — the gate before a stable release is published
+//
+//   * anti-rollback: a published (non-draft) release with a HIGHER version
+//     than --version exists -> fail; the latest feed is never moved backwards.
+//   * same version: a published release whose version equals --version ->
+//     already_published=true (the publish step is skipped: one version, one
+//     release, never published twice).
+//   * otherwise already_published=false: the caller may publish as latest.
+// Drafts never count as published.
+// --------------------------------------------------------------------------
+function verifyStable(argv) {
+  const o = parseArgs(argv);
+  const want = typeof o.version === 'string' ? o.version.replace(/^v/, '') : '';
+  const tag = typeof o.tag === 'string' ? o.tag : '';
+  if (want === '') fail('verify-stable needs --version <version>');
+  const cand = releaseVersionKey(want);
+  if (!cand || !/^\d+\.\d+\.\d+-onebot\.\d+$/.test(want)) {
+    fail(`--version ${JSON.stringify(want)} is not a fork version (X.Y.Z-onebot.N)`);
+  }
+  if (tag !== '' && releaseVersionKey(tag) === null) {
+    fail(`--tag ${JSON.stringify(tag)} is not a fork release tag`);
+  }
+  const list = readReleaseList(path.resolve(typeof o.releases === 'string' ? o.releases : 'releases.json'));
+
+  group('Stable publish gate · anti-rollback + same-version');
+  const higher = [];
+  const same = [];
+  let newest = null;
+  for (const r of list) {
+    if (!r || r.isDraft === true) continue; // drafts are not published
+    const v = releaseVersionKey(r.tagName);
+    if (v === null) continue;
+    const cmp = compareReleaseVersions(v, cand);
+    if (cmp > 0) higher.push(String(r.tagName));
+    else if (cmp === 0) same.push(String(r.tagName));
+    if (newest === null || compareReleaseVersions(v, newest) > 0) newest = v;
+  }
+
+  if (higher.length > 0) {
+    fail(
+      `anti-rollback: published release ${higher.join(', ')} is newer than ${want}; refusing to publish an older version as latest`,
+    );
+  }
+  const already = same.length > 0;
+  if (already) {
+    ok(`version ${want} is already published (${same.join(', ')}); nothing to publish again`);
+  } else {
+    ok(`version ${want} is newer than every published release (${newest ? newest.raw : 'none'}); may be published as latest`);
+  }
+  writeOutputs(o['github-output'], {
+    already_published: already ? 'true' : 'false',
+    latest_published_version: newest ? newest.raw : '',
+  });
+  return { ok: true, version: want, alreadyPublished: already, newestPublished: newest?.raw ?? '' };
+}
+
+// --------------------------------------------------------------------------
 // refuse-published — a published release is never overwritten
 // --------------------------------------------------------------------------
 function refusePublished(argv) {
@@ -1966,7 +2071,15 @@ function refusePublished(argv) {
 
   group('Refuse to overwrite a published release');
   const names = new Set([tag, version].filter(Boolean));
-  const matching = list.filter((r) => names.has(String(r.tagName ?? '')));
+  // A release for the same VERSION counts under any tag spelling
+  // (v0.4.3124-onebot.6, 0.4.3124-onebot.6, ...-on-v0.4.3124).
+  const want = releaseVersionKey(version !== '' ? version : tag);
+  const sameVersion = (r) => {
+    if (want === null) return false;
+    const v = releaseVersionKey(r.tagName);
+    return v !== null && compareReleaseVersions(v, want) === 0;
+  };
+  const matching = list.filter((r) => r && (names.has(String(r.tagName ?? '')) || sameVersion(r)));
   const published = matching.filter((r) => r.isDraft !== true);
   const drafts = matching.filter((r) => r.isDraft === true);
   if (published.length > 0) {
@@ -2036,6 +2149,7 @@ function main() {
     'package-windows': packageWindows,
     'sign-feed': signFeed,
     'verify-feed': verifyFeed,
+    'verify-stable': verifyStable,
     'refuse-published': refusePublished,
   };
   const handler = handlers[sub];

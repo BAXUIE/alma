@@ -74,6 +74,10 @@ const FAKE_GH = `#!/usr/bin/env bash
 echo "$*" >> "$CASE_DIR/calls.log"
 args="$*"
 case "$args" in
+  *"release list"*)
+    if [ -f "$CASE_DIR/fail-releases" ]; then echo "gh: simulated release list failure" >&2; exit 1; fi
+    cat "$CASE_DIR/releases.json" 2>/dev/null || echo "[]"
+    ;;
   *"/actions/workflows/"*"/runs?"*)
     if [ -f "$CASE_DIR/fail-runs" ]; then echo "gh: simulated API failure" >&2; exit 1; fi
     cat "$CASE_DIR/runs.tsv" 2>/dev/null
@@ -128,13 +132,15 @@ function pastIso(days = 1) {
   return new Date(Date.now() - days * 86400 * 1000).toISOString().replace(/\.\d+Z$/, 'Z');
 }
 
-function runDedup({ event = 'schedule', runs = [], artifacts = {}, zips = {}, failRuns = false } = {}) {
+function runDedup({ event = 'schedule', runs = [], artifacts = {}, zips = {}, failRuns = false, releases = PUBLISHED, failReleases = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wf-dedup-'));
   const bin = path.join(dir, 'bin');
   fs.mkdirSync(bin);
   const gh = path.join(bin, 'gh');
   fs.writeFileSync(gh, FAKE_GH.replace(/\r\n/g, '\n'), { mode: 0o755 });
   fs.writeFileSync(path.join(dir, 'dedup.sh'), DEDUP_SCRIPT + '\n', 'utf8');
+  fs.writeFileSync(path.join(dir, 'releases.json'), JSON.stringify(releases), 'utf8');
+  if (failReleases) fs.writeFileSync(path.join(dir, 'fail-releases'), '1');
   fs.writeFileSync(path.join(dir, 'runs.tsv'),
     runs.map((r) => [r.id, r.head_sha ?? FORK_SHA, r.conclusion ?? 'success'].join('\t')).join('\n') + (runs.length ? '\n' : ''));
   for (const [runId, arts] of Object.entries(artifacts)) {
@@ -161,6 +167,7 @@ function runDedup({ event = 'schedule', runs = [], artifacts = {}, zips = {}, fa
     THIS_RUN_ID: THIS_RUN,
     FORK_SHA,
     UPSTREAM_SHA,
+    UPSTREAM_TAG: 'v0.4.3124',
     WORKFLOW_FILE: 'onebot-release.yml',
   };
   const p = spawnSync(bashExe(), ['case.sh'], { cwd: dir, env, encoding: 'utf8', timeout: 60000 });
@@ -176,6 +183,7 @@ function runDedup({ event = 'schedule', runs = [], artifacts = {}, zips = {}, fa
 }
 
 const ART = (id = '501', extra = {}) => ({ id: String(id), name: 'onebot-candidate-0.4.3123-onebot.6-on-v0.4.3123', expired: false, ...extra });
+const PUBLISHED = [{ tagName: 'v0.4.3124-onebot.6', isDraft: false, isPrerelease: false }];
 
 test('dedup: manual run is never deduplicated and never calls the API', () => {
   const r = runDedup({ event: 'workflow_dispatch', runs: [{ id: '111' }], artifacts: { 111: [ART()] }, zips: { 501: manifest(UPSTREAM_SHA) } });
@@ -291,6 +299,42 @@ test('dedup: expired candidate on newest run, valid on older run -> skips on the
   assert.equal(r.out.prior_run, '111');
 });
 
+test('dedup: a valid candidate whose version is NOT published yet does not skip (sign + publish runs)', () => {
+  const r = runDedup({ runs: [{ id: '111' }], artifacts: { 111: [ART()] }, zips: { 501: manifest(UPSTREAM_SHA) }, releases: [] });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.skip, 'false');
+  assert.match(r.out.reason, /no published release/);
+});
+
+test('dedup: a draft of the same version does not count as published -> does not skip', () => {
+  const r = runDedup({
+    runs: [{ id: '111' }],
+    artifacts: { 111: [ART()] },
+    zips: { 501: manifest(UPSTREAM_SHA) },
+    releases: [{ tagName: 'v0.4.3124-onebot.6', isDraft: true, isPrerelease: false }],
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.skip, 'false');
+});
+
+test('dedup: a published release for another upstream version does not count -> does not skip', () => {
+  const r = runDedup({
+    runs: [{ id: '111' }],
+    artifacts: { 111: [ART()] },
+    zips: { 501: manifest(UPSTREAM_SHA) },
+    releases: [{ tagName: 'v0.4.3123-onebot.6', isDraft: false, isPrerelease: false }],
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.skip, 'false');
+});
+
+test('dedup: release list lookup error never skips (sign + publish retries) and still succeeds', () => {
+  const r = runDedup({ runs: [{ id: '111' }], artifacts: { 111: [ART()] }, zips: { 501: manifest(UPSTREAM_SHA) }, failReleases: true });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.skip, 'false');
+  assert.match(r.stdout, /could not list releases/);
+});
+
 // ---------------------------------------------------------------------------
 // Workflow wiring: no write permission added, dedup only gates verify, signing
 // approval and the existing gates stay in place.
@@ -318,10 +362,14 @@ test('wiring: top-level permissions stay read-only; dedup job adds only actions:
   assert.match(dedup, /actions: read/);
   assert.match(dedup, /contents: read/);
   assert.doesNotMatch(dedup, /:\s*write/);
-  // release-draft stays the only job with contents: write (manual draft only).
+  // Only the two clean release jobs hold contents: write; the signing key is
+  // referenced by the sign job's sign step alone.
   const writeJobs = [...wfText.matchAll(/^\s+contents:\s*write\s*$/gm)].length;
-  assert.equal(writeJobs, 1);
+  assert.equal(writeJobs, 2);
   assert.match(jobBlock('release-draft'), /contents:\s*write/);
+  assert.match(jobBlock('release-stable'), /contents:\s*write/);
+  assert.equal([...wfText.matchAll(/secrets\.ALMA_UPDATE_SIGNING_KEY/g)].length, 1);
+  assert.match(jobBlock('sign'), /secrets\.ALMA_UPDATE_SIGNING_KEY/);
 });
 
 test('wiring: verify is skipped only by dedup skip and still needs preflight+upstream', () => {
@@ -344,18 +392,48 @@ test('wiring: schedule keeps both Beijing-time crons and no push/pull_request tr
   assert.match(onBlock[1], /^\s+workflow_dispatch:/m);
 });
 
-test('wiring: signing approval and manual-draft-only release boundary are preserved', () => {
+test('wiring: sign runs only from the trusted repo default branch for schedule / manual stable / manual draft', () => {
   const sign = jobBlock('sign');
   assert.match(sign, /environment: onebot-release-signing/);
-  assert.match(sign, /if: github\.event_name == 'workflow_dispatch' && needs\.preflight\.outputs\.release_channel == 'draft'/);
+  assert.match(sign, /github\.repository == 'BAXUIE\/alma'/);
+  assert.match(sign, /github\.ref == format\('refs\/heads\/\{0\}', github\.event\.repository\.default_branch\)/);
+  assert.match(sign, /github\.event_name == 'schedule'/);
+  assert.match(sign, /needs\.preflight\.outputs\.release_channel == 'stable'/);
+  assert.match(sign, /needs\.preflight\.outputs\.release_channel == 'draft'/);
+  assert.match(sign, /needs: \[preflight, build\]/);
+  // exactly one job is bound to the signing environment
+  assert.equal([...wfText.matchAll(/^\s+environment: onebot-release-signing\s*$/gm)].length, 1);
+});
+
+test('wiring: draft stays manual-draft-only; stable publish is its own clean job (no signing env, no upstream tree)', () => {
   const draft = jobBlock('release-draft');
   assert.match(draft, /if: github\.event_name == 'workflow_dispatch' && needs\.preflight\.outputs\.release_channel == 'draft' && needs\.sign\.outputs\.signed == 'true'/);
+  const stable = jobBlock('release-stable');
+  assert.match(stable, /needs: \[preflight, upstream, verify, build, sign\]/);
+  assert.match(stable, /needs\.preflight\.outputs\.release_channel == 'stable' && needs\.sign\.outputs\.signed == 'true'/);
+  assert.doesNotMatch(stable, /\n\s+environment:/);
+  assert.match(stable, /verify-feed/);
+  assert.match(stable, /verify-stable/);
+  assert.match(stable, /--latest/);
+  assert.match(stable, /--draft=false --latest/);
+  for (const j of ['sign', 'release-draft', 'release-stable']) {
+    const blk = jobBlock(j);
+    assert.match(blk, /sparse-checkout: \.github\/onebot/, `${j}: trusted sparse checkout`);
+    assert.doesNotMatch(blk, /onebot-tree/, `${j}: must not touch the built tree`);
+  }
+});
+
+test('wiring: schedule resolves to the stable channel; dispatch offers candidate, draft and stable', () => {
+  assert.match(wfText, /UPSTREAM_REF="latest"\n\s+RELEASE_CHANNEL="stable"/);
+  const onBlock = wfText.match(/^on:\n([\s\S]*?)^permissions:/m)[1];
+  for (const opt of ['- candidate', '- draft', '- stable']) assert.ok(onBlock.includes(opt), `releaseChannel option ${opt}`);
 });
 
 test('wiring: summary needs dedup and reports the dedup skip verdict', () => {
   const summary = jobBlock('summary');
-  assert.match(summary, /needs: \[preflight, upstream, dedup, verify, build, sign, release-draft\]/);
+  assert.match(summary, /needs: \[preflight, upstream, dedup, verify, build, sign, release-draft, release-stable\]/);
   assert.match(summary, /DEDUP_SKIP: \$\{\{ needs\.dedup\.outputs\.skip \}\}/);
+  assert.match(summary, /RESULT_STABLE: \$\{\{ needs\.release-stable\.result \}\}/);
   assert.match(summary, /SKIPPED by dedup/);
 });
 
@@ -377,4 +455,101 @@ test('wiring: verify and build fetch the pinned manifest baseline tag before ver
     assert.match(block, /series-manifest\.json'\)\.baseTag/);
     assert.match(block, /series-manifest\.json'\)\.baseCommit/);
   }
+});
+
+// ---------------------------------------------------------------------------
+// verify-stable: anti-rollback + same-version gate run right before the stable
+// publish job attaches the signed assets as the latest Release.
+// ---------------------------------------------------------------------------
+const releaseMjs = path.join(here, 'release.mjs');
+
+function runReleaseMjs(args) {
+  const p = spawnSync(process.execPath, [releaseMjs, ...args], { encoding: 'utf8', timeout: 60000 });
+  return { status: p.status, stdout: p.stdout || '', stderr: p.stderr || '' };
+}
+
+function runVerifyStable(releases, { version = '0.4.3124-onebot.6', tag = 'v0.4.3124-onebot.6' } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wf-stable-'));
+  const file = path.join(dir, 'releases.json');
+  fs.writeFileSync(file, JSON.stringify(releases), 'utf8');
+  const out = path.join(dir, 'out.txt');
+  const r = runReleaseMjs(['verify-stable', '--releases', file, '--version', version, '--tag', tag, '--github-output', out]);
+  const outText = fs.existsSync(out) ? fs.readFileSync(out, 'utf8') : '';
+  fs.rmSync(dir, { recursive: true, force: true });
+  const kv = {};
+  for (const line of outText.split(/\r?\n/)) {
+    const i = line.indexOf('=');
+    if (i > 0) kv[line.slice(0, i)] = line.slice(i + 1);
+  }
+  return { ...r, out: kv };
+}
+
+test('verify-stable: nothing published yet -> may publish', () => {
+  const r = runVerifyStable([]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.already_published, 'false');
+});
+
+test('verify-stable: older published versions do not block a newer one', () => {
+  const r = runVerifyStable([
+    { tagName: 'v0.4.3123-onebot.6', isDraft: false },
+    { tagName: '0.4.3122-onebot.6-on-v0.4.3122', isDraft: false },
+  ]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.already_published, 'false');
+  assert.equal(r.out.latest_published_version, '0.4.3123-onebot.6');
+});
+
+test('verify-stable: the same version already published -> already_published=true (no duplicate)', () => {
+  const r = runVerifyStable([{ tagName: 'v0.4.3124-onebot.6', isDraft: false }]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.already_published, 'true');
+});
+
+test('verify-stable: legacy -on-v<tag> spelling of the same version counts as published', () => {
+  const r = runVerifyStable([{ tagName: '0.4.3124-onebot.6-on-v0.4.3124', isDraft: false }]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.already_published, 'true');
+});
+
+test('verify-stable: a draft of the same version is not published and does not count', () => {
+  const r = runVerifyStable([{ tagName: 'v0.4.3124-onebot.6', isDraft: true }]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.already_published, 'false');
+});
+
+test('verify-stable: a newer published version blocks an older one (anti-rollback)', () => {
+  const r = runVerifyStable([{ tagName: 'v0.5.0-onebot.6', isDraft: false }]);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr + r.stdout, /anti-rollback/);
+});
+
+test('verify-stable: a higher -onebot.N of the same base blocks a lower one (anti-rollback)', () => {
+  const r = runVerifyStable([{ tagName: 'v0.4.3124-onebot.7', isDraft: false }]);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr + r.stdout, /anti-rollback/);
+});
+
+test('verify-stable: a version that is not X.Y.Z-onebot.N is refused', () => {
+  const r = runVerifyStable([], { version: '0.4.3124', tag: 'v0.4.3124' });
+  assert.notEqual(r.status, 0);
+});
+
+test('refuse-published: a published stable release blocks the same version under another tag spelling', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wf-refuse-'));
+  const file = path.join(dir, 'releases.json');
+  fs.writeFileSync(file, JSON.stringify([{ tagName: 'v0.4.3124-onebot.6', isDraft: false }]), 'utf8');
+  const r = runReleaseMjs(['refuse-published', '--releases', file, '--tag', '0.4.3124-onebot.6', '--version', '0.4.3124-onebot.6']);
+  fs.rmSync(dir, { recursive: true, force: true });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr + r.stdout, /already PUBLISHED/);
+});
+
+test('refuse-published: a draft of the same version is only refreshed, not refused', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wf-refuse-'));
+  const file = path.join(dir, 'releases.json');
+  fs.writeFileSync(file, JSON.stringify([{ tagName: 'v0.4.3124-onebot.6', isDraft: true }]), 'utf8');
+  const r = runReleaseMjs(['refuse-published', '--releases', file, '--tag', 'v0.4.3124-onebot.6', '--version', '0.4.3124-onebot.6']);
+  fs.rmSync(dir, { recursive: true, force: true });
+  assert.equal(r.status, 0, r.stderr);
 });
