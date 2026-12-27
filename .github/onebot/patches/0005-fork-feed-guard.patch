@@ -1,0 +1,104 @@
+diff --git a/desktop-native/internal/app/pkgupd_forkfeed_test.go b/desktop-native/internal/app/pkgupd_forkfeed_test.go
+new file mode 100644
+index 0000000..9f44275
+--- /dev/null
++++ b/desktop-native/internal/app/pkgupd_forkfeed_test.go
+@@ -0,0 +1,61 @@
++package app
++
++import (
++	"context"
++	"errors"
++	"testing"
++)
++
++// A build whose app-update.yml is one nupdate refuses (internal/nupdate/fork.go:
++// a fork build without its own feed, its own product or a pinned signing key)
++// reports that refusal and reaches no other updater — neither mygo's nor the
++// official feed (pkgupd_updater.go: pkgCheck, pkgUpdatesEnabled). "Restart to
++// update" is the third of those three entries: with a refused config there is
++// nothing staged, so it must not restart the app as if an update had been
++// installed.
++
++func refusedFeedErr() error {
++	return errors.New("nupdate: the feed configuration is not usable")
++}
++
++func TestPkgCheckReportsRefusedFeedConfig(t *testing.T) {
++	t.Setenv(isoUpdEnv, "") // not the isolated OneBot updater
++	if pkgNativeUpdater() != nil {
++		t.Skip("this build has a usable native updater; the refusal cannot be observed here")
++	}
++	old := pkgFeedErr
++	pkgFeedErr = refusedFeedErr()
++	t.Cleanup(func() { pkgFeedErr = old })
++
++	up, err := pkgCheck(context.Background())
++	if up != nil {
++		t.Fatalf("pkgCheck offered an update (%+v) with a refused feed config", up)
++	}
++	if !errors.Is(err, pkgFeedErr) {
++		t.Fatalf("pkgCheck error = %v, want the refused feed config %v", err, pkgFeedErr)
++	}
++	if pkgUpdatesEnabled() {
++		t.Fatal("pkgUpdatesEnabled reported updates available with a refused feed config")
++	}
++}
++
++func TestPkgRelaunchRefusesRefusedFeedConfig(t *testing.T) {
++	t.Setenv(isoUpdEnv, "") // not the isolated OneBot updater
++	if pkgNativeUpdater() != nil {
++		t.Skip("this build has a usable native updater; the refusal cannot be observed here")
++	}
++	old := pkgFeedErr
++	pkgFeedErr = refusedFeedErr()
++	t.Cleanup(func() { pkgFeedErr = old })
++
++	relaunched := false
++	oldRelaunch := pkgRelaunchApp
++	pkgRelaunchApp = func() { relaunched = true }
++	t.Cleanup(func() { pkgRelaunchApp = oldRelaunch })
++
++	pkgRelaunch()
++
++	if relaunched {
++		t.Fatal("pkgRelaunch reached mygo.App.Relaunch with a refused feed config")
++	}
++}
+diff --git a/desktop-native/internal/app/pkgupd_updater.go b/desktop-native/internal/app/pkgupd_updater.go
+index 542a382..d539a49 100644
+--- a/desktop-native/internal/app/pkgupd_updater.go
++++ b/desktop-native/internal/app/pkgupd_updater.go
+@@ -160,6 +160,10 @@ func pkgCheck(ctx context.Context) (*pkgUpdate, error) {
+ 	return &pkgUpdate{Version: up.Version, Notes: up.Notes, mg: up}, nil
+ }
+ 
++// pkgRelaunchApp is mygo.App.Relaunch, the official relaunch path. It is a
++// seam so a test can prove a refused feed config never reaches it.
++var pkgRelaunchApp = mygo.App.Relaunch
++
+ // pkgRelaunch is "Restart to update". The native updater's helper swaps
+ // the new app in once this process exits and opens it when asked to, so
+ // the app quits rather than calling mygo.App.Relaunch, which would open
+@@ -171,6 +175,14 @@ func pkgRelaunch() {
+ 		isoInstallAndQuit()
+ 		return
+ 	}
++	if pkgFeedErr != nil {
++		// The feed config is one nupdate refused (internal/nupdate/fork.go):
++		// such a build reports it (pkgCheck, pkgUpdatesEnabled) and never
++		// reaches another updater — nor the official relaunch path, which
++		// would reopen the same bundle as if an update had been installed.
++		log.Printf("updater: refusing to restart to install: %v", pkgFeedErr)
++		return
++	}
+ 	lcNoteQuit("update-install", nil) // quitAndInstall
+ 	a2AnnounceSilentInstall()         // a2_update.go: Windows toast, 400ms
+ 	if u := pkgNativeUpdater(); u != nil && u.Staged() {
+@@ -180,5 +192,5 @@ func pkgRelaunch() {
+ 		mygo.App.Quit()
+ 		return
+ 	}
+-	mygo.App.Relaunch()
++	pkgRelaunchApp()
+ }
