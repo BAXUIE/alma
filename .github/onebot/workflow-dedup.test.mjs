@@ -400,9 +400,23 @@ test('wiring: sign runs only from the trusted repo default branch for schedule /
   assert.match(sign, /github\.event_name == 'schedule'/);
   assert.match(sign, /needs\.preflight\.outputs\.release_channel == 'stable'/);
   assert.match(sign, /needs\.preflight\.outputs\.release_channel == 'draft'/);
-  assert.match(sign, /needs: \[preflight, build\]/);
+  assert.match(sign, /needs: \[preflight, upstream, verify, build\]/);
   // exactly one job is bound to the signing environment
   assert.equal([...wfText.matchAll(/^\s+environment: onebot-release-signing\s*$/gm)].length, 1);
+});
+
+test('wiring: every needs.<job> reference is a declared dependency of that job', () => {
+  const jobs = ['preflight', 'upstream', 'dedup', 'verify', 'build', 'sign', 'release-draft', 'release-stable', 'summary'];
+  for (const j of jobs) {
+    const blk = jobBlock(j);
+    const mArr = blk.match(/^\s+needs: \[([^\]]*)\]/m);
+    const mOne = blk.match(/^\s+needs: ([a-z][a-z-]*)\s*$/m);
+    const declared = mArr ? mArr[1].split(',').map((s) => s.trim()) : mOne ? [mOne[1]] : [];
+    const refs = new Set([...blk.matchAll(/needs\.([a-z][a-z-]*)\./g)].map((x) => x[1]));
+    for (const r of refs) {
+      assert.ok(declared.includes(r), `${j}: references needs.${r} but needs: [${declared.join(', ')}] does not declare it`);
+    }
+  }
 });
 
 test('wiring: draft stays manual-draft-only; stable publish is its own clean job (no signing env, no upstream tree)', () => {
