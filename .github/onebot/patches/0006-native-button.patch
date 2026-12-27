@@ -1,0 +1,329 @@
+diff --git a/desktop-native/internal/app/gd1_launch.go b/desktop-native/internal/app/gd1_launch.go
+index bb31459a8..a78f92bd5 100644
+--- a/desktop-native/internal/app/gd1_launch.go
++++ b/desktop-native/internal/app/gd1_launch.go
+@@ -692,7 +692,7 @@ func (a *App) gd1Relaunch(args []string) {
+ 		return
+ 	}
+ 	lcNoteQuit("relaunch:remote-launch", nil)
+-	if u := pkgNativeUpdater(); u != nil && ge1RelaunchStaged(u, a.gd1Quit) { // ge1_update_onquit.go
++	if u := pkgNativeUpdater(); !ownDesktop() && u != nil && ge1RelaunchStaged(u, a.gd1Quit) { // ge1_update_onquit.go
+ 		return
+ 	}
+ 	os.Args = append([]string{os.Args[0]}, args...) // mygo relaunches with os.Args[1:]
+diff --git a/desktop-native/internal/app/onebot_button_test.go b/desktop-native/internal/app/onebot_button_test.go
+new file mode 100644
+index 000000000..139c71ad7
+--- /dev/null
++++ b/desktop-native/internal/app/onebot_button_test.go
+@@ -0,0 +1,61 @@
++package app
++
++import (
++	"github.com/egoist/mygo"
++	"github.com/yetone/alma/desktop-native/internal/nupdate"
++	"io"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++type buttonTransport struct{ calls chan string }
++
++func (b buttonTransport) RoundTrip(r *http.Request) (*http.Response, error) {
++	b.calls <- r.URL.String()
++	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("version: 0.4.3067-onebot.5\nproduct: alma-native-onebot\nfiles:\n  - url: alma-win-x64.zip\n    size: 500\n    sha512: abc\n")), Header: http.Header{}}, nil
++}
++func TestOneBotOriginalButton(t *testing.T) {
++	old := mygo.App.Version()
++	mygo.App.SetVersion("0.4.3067-onebot.5")
++	defer mygo.App.SetVersion(old)
++	t.Setenv(isoUpdEnv, t.TempDir())
++	if isoUpdConfigured() {
++		t.Fatal("legacy override")
++	}
++	pkgNativeUpdater()
++	prev, err0, state := pkgNative, pkgFeedErr, aboutUpd
++	defer func() { pkgNative, pkgFeedErr, aboutUpd = prev, err0, state }()
++	c := &nupdate.Config{Target: filepath.Join(t.TempDir(), "Alma"), GOOS: "windows", GOARCH: "amd64", Source: nupdate.SourceFork, Product: nupdate.ForkProduct, URL: "https://github.com/BAXUIE/alma/releases/latest/download/", Version: mygo.App.Version(), Channel: "latest"}
++	if path := os.Getenv("ONEBOT_TEST_BUNDLE"); path != "" {
++		var err error
++		c, err = nupdate.Load(path, filepath.Join(path, "Alma.exe"), mygo.App.Version())
++		if err != nil {
++			t.Fatal(err)
++		}
++		if err = checkOwnFeed(c); err != nil {
++			t.Fatal(err)
++		}
++		bad := *c
++		bad.URL = "https://updates.alma.now/"
++		if checkOwnFeed(&bad) == nil {
++			t.Fatal("official feed accepted")
++		}
++	}
++	tr := buttonTransport{make(chan string, 4)}
++	pkgNative = &nupdate.Updater{Config: c, Client: &http.Client{Transport: tr}}
++	pkgFeedErr = nil
++	aboutUpd = aboutUpdate{}
++	sh := newSettingsHarness(t, "about", 1100)
++	sh.frames(10)
++	sh.click(t, "Check for updates")
++	sh.frames(30)
++	if len(tr.calls) != 1 || <-tr.calls != "https://github.com/BAXUIE/alma/releases/latest/download/latest.yml" || aboutUpd.status != "update-not-available" {
++		t.Fatalf("calls=%d status=%s detail=%s", len(tr.calls), aboutUpd.status, aboutUpd.detail)
++	}
++	if sh.a.updOnBgDownloaded() {
++		t.Fatal("automatic restart armed")
++	}
++}
+diff --git a/desktop-native/internal/app/pkgupd_isolated.go b/desktop-native/internal/app/pkgupd_isolated.go
+index cd6bca0f4..1440c8a7a 100644
+--- a/desktop-native/internal/app/pkgupd_isolated.go
++++ b/desktop-native/internal/app/pkgupd_isolated.go
+@@ -105,7 +105,7 @@ var (
+ // isoUpdConfigured reports whether the isolated updater is selected. Once
+ // the environment names it, the app never uses any other updater.
+ func isoUpdConfigured() bool {
+-	return strings.TrimSpace(os.Getenv(isoUpdEnv)) != ""
++	return !ownDesktop() && strings.TrimSpace(os.Getenv(isoUpdEnv)) != ""
+ }
+ 
+ // isoUpdDir resolves and validates ALMA_ONEBOT_UPDATE_DIR.
+diff --git a/desktop-native/internal/app/pkgupd_updater.go b/desktop-native/internal/app/pkgupd_updater.go
+index d539a49eb..72e022994 100644
+--- a/desktop-native/internal/app/pkgupd_updater.go
++++ b/desktop-native/internal/app/pkgupd_updater.go
+@@ -2,9 +2,12 @@ package app
+ 
+ import (
+ 	"context"
++	"crypto/sha256"
+ 	"errors"
++	"fmt"
+ 	"log"
+ 	"os"
++	"strings"
+ 	"sync"
+ 
+ 	"github.com/egoist/mygo"
+@@ -51,7 +54,9 @@ func (p *pkgUpdate) Install(ctx context.Context, progress func(done, total int64
+ 		if err := p.native.Install(ctx, progress); err != nil {
+ 			return err
+ 		}
+-		ge1WatchQuit() // ge1_update_onquit.go: install on quit
++		if !ownDesktop() {
++			ge1WatchQuit() // ge1_update_onquit.go: install on quit
++		}
+ 		return nil
+ 	case p.mg != nil:
+ 		return p.mg.Install(ctx, progress)
+@@ -70,6 +75,15 @@ var (
+ 	pkgFeedErr error
+ )
+ 
++func ownDesktop() bool { return strings.Contains(mygo.App.Version(), "-onebot.") }
++
++func checkOwnFeed(c *nupdate.Config) error {
++	if !c.IsFork() || strings.TrimSuffix(c.URL, "/") != "https://github.com/BAXUIE/alma/releases/latest/download" || c.Channel != "latest" || c.Product != nupdate.ForkProduct || fmt.Sprintf("%x", sha256.Sum256(c.PublicKey)) != "27558158756316f825997add3e2c1bdd70975b5c8ac240ae8606d53261360080" {
++		return fmt.Errorf("%w: expected signed BAXUIE/alma updates", nupdate.ErrFeedConfig)
++	}
++	return nil
++}
++
+ func pkgNativeUpdater() *nupdate.Updater {
+ 	if isoUpdConfigured() {
+ 		// Isolated OneBot build: the official native updater is never
+@@ -78,6 +92,9 @@ func pkgNativeUpdater() *nupdate.Updater {
+ 		return nil
+ 	}
+ 	pkgOnce.Do(func() {
++		if ownDesktop() {
++			pkgFeedErr = nupdate.ErrFeedConfig
++		}
+ 		res, err := mygo.App.Path(mygo.PathResources)
+ 		if err != nil {
+ 			return
+@@ -93,6 +110,13 @@ func pkgNativeUpdater() *nupdate.Updater {
+ 			}
+ 			return
+ 		}
++		if ownDesktop() {
++			pkgFeedErr = checkOwnFeed(c)
++			if pkgFeedErr != nil {
++				log.Printf("updater: %v", pkgFeedErr)
++				return
++			}
++		}
+ 		if r := c.DisabledReason(); r != "" {
+ 			log.Printf("updater: %s cannot update itself: %s", c.Target, r)
+ 		}
+@@ -175,6 +199,10 @@ func pkgRelaunch() {
+ 		isoInstallAndQuit()
+ 		return
+ 	}
++	native := pkgNativeUpdater()
++	if ownDesktop() && (native == nil || !native.Staged()) {
++		return
++	}
+ 	if pkgFeedErr != nil {
+ 		// The feed config is one nupdate refused (internal/nupdate/fork.go):
+ 		// such a build reports it (pkgCheck, pkgUpdatesEnabled) and never
+@@ -188,6 +216,9 @@ func pkgRelaunch() {
+ 	if u := pkgNativeUpdater(); u != nil && u.Staged() {
+ 		if err := u.MarkRelaunch(); err != nil {
+ 			log.Printf("updater: %v", err)
++			if ownDesktop() {
++				return
++			}
+ 		}
+ 		mygo.App.Quit()
+ 		return
+diff --git a/desktop-native/internal/app/upd_schedule.go b/desktop-native/internal/app/upd_schedule.go
+index 24619c39e..4c068e040 100644
+--- a/desktop-native/internal/app/upd_schedule.go
++++ b/desktop-native/internal/app/upd_schedule.go
+@@ -400,7 +400,7 @@ func (a *App) updTick(now time.Time) {
+ // is staged: true when an automatic restart now waits for it, so no
+ // "restart to finish" notice is needed.
+ func (a *App) updOnBgDownloaded() bool {
+-	if isoUpdConfigured() {
++	if ownDesktop() || isoUpdConfigured() {
+ 		return false // isolated OneBot build: no automatic restart
+ 	}
+ 	pr := a.updPrefs()
+@@ -433,7 +433,7 @@ func (a *App) updBusyNow() updBusy {
+ func (a *App) updMaybeRestart() {
+ 	st := a.cvApp()
+ 	u := &aboutUpd
+-	if isoUpdConfigured() {
++	if ownDesktop() || isoUpdConfigured() {
+ 		return // isolated OneBot build: installs only after the user's confirmation
+ 	}
+ 	if u.status != "update-downloaded" || u.restarting || st.updAsking {
+diff --git a/desktop-native/internal/nupdate/onebot_bundle.go b/desktop-native/internal/nupdate/onebot_bundle.go
+new file mode 100644
+index 000000000..3f77999ea
+--- /dev/null
++++ b/desktop-native/internal/nupdate/onebot_bundle.go
+@@ -0,0 +1,36 @@
++package nupdate
++
++import (
++	"bytes"
++	"fmt"
++	"os"
++	"path/filepath"
++	"regexp"
++	"strings"
++)
++
++var onebotVersion = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+-onebot\.[0-9]+$`)
++
++// A valid signature authenticates the zip. Also catch a release packaged
++// without the channel, or one which would switch feeds on its next launch.
++func verifyOneBotBundle(current *Config, root, version string) error {
++	exe := filepath.Join(root, "Alma.exe")
++	next, err := Load(root, exe, version)
++	if err != nil {
++		return err
++	}
++	if !onebotVersion.MatchString(version) || !next.IsFork() || next.FeedURL() != current.FeedURL() || !bytes.Equal(next.PublicKey, current.PublicKey) {
++		return fmt.Errorf("OneBot: update source, signing key or version changed unexpectedly")
++	}
++	stamp, err := os.ReadFile(filepath.Join(root, "alma-server", "VERSION"))
++	if err != nil || strings.TrimSpace(strings.SplitN(string(stamp), "\n", 2)[0]) != "alma-server "+version {
++		return fmt.Errorf("OneBot: server version mismatch")
++	}
++	for name, marker := range map[string]string{"Alma.exe": "CHOnebotStatus", "alma-server/go/alma-server.exe": "internal/onebot."} {
++		b, err := os.ReadFile(filepath.Join(root, name))
++		if err != nil || !bytes.Contains(b, []byte(marker)) || !bytes.Contains(b, []byte("/api/onebot/status")) || !bytes.Contains(b, []byte(version)) {
++			return fmt.Errorf("OneBot: missing channel or wrong version in %s", name)
++		}
++	}
++	return nil
++}
+diff --git a/desktop-native/internal/nupdate/onebot_bundle_test.go b/desktop-native/internal/nupdate/onebot_bundle_test.go
+new file mode 100644
+index 000000000..2bad4bd0a
+--- /dev/null
++++ b/desktop-native/internal/nupdate/onebot_bundle_test.go
+@@ -0,0 +1,40 @@
++package nupdate
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestOneBotBundle(t *testing.T) {
++	root := os.Getenv("ONEBOT_TEST_BUNDLE")
++	if root == "" {
++		t.Skip("requires unpacked Windows release")
++	}
++	v := "0.4.3067-onebot.4"
++	c, err := Load(root, filepath.Join(root, "Alma.exe"), v)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err = verifyOneBotBundle(c, root, v); err != nil {
++		t.Fatal(err)
++	}
++	for _, file := range []string{"Alma.exe", "alma-server/go/alma-server.exe", "app-update.yml"} {
++		dir := t.TempDir()
++		for _, name := range []string{"Alma.exe", "alma-server/go/alma-server.exe", "app-update.yml", "alma-server/VERSION"} {
++			if name == file {
++				continue
++			}
++			dest := filepath.Join(dir, name)
++			if err := os.MkdirAll(filepath.Dir(dest), 0700); err != nil {
++				t.Fatal(err)
++			}
++			if err := os.Link(filepath.Join(root, name), dest); err != nil {
++				t.Fatal(err)
++			}
++		}
++		if err = verifyOneBotBundle(c, dir, v); err == nil {
++			t.Fatal("accepted incomplete bundle", file)
++		}
++	}
++}
+diff --git a/desktop-native/internal/nupdate/update.go b/desktop-native/internal/nupdate/update.go
+index 2b96a791f..79b6d9c8e 100644
+--- a/desktop-native/internal/nupdate/update.go
++++ b/desktop-native/internal/nupdate/update.go
+@@ -144,6 +144,9 @@ func (u *Updater) Check(ctx context.Context) (*Update, error) {
+ 	if feed.Product != c.Product {
+ 		return nil, fmt.Errorf("nupdate: %s is not a %s feed (product %q)", feedURL, c.Product, feed.Product)
+ 	}
++	if c.IsFork() && onebotVersion.MatchString(c.Version) && !onebotVersion.MatchString(feed.Version) {
++		return nil, fmt.Errorf("OneBot: refusing a non-channel release")
++	}
+ 	if Compare(feed.Version, c.Version) <= 0 {
+ 		return nil, ErrNoUpdate
+ 	}
+@@ -238,6 +241,10 @@ func (up *Update) Install(ctx context.Context, progress func(done, total int64))
+ 	if u.hd1AlreadyStaged(up.Version) {
+ 		return nil // hd1_supersede.go: downloaded once already
+ 	}
++	guard := c.IsFork() && c.GOOS == "windows" && onebotVersion.MatchString(c.Version)
++	if guard && up.k2Kind != "" {
++		return fmt.Errorf("OneBot: expected a Windows zip")
++	}
+ 	if up.k2Kind != "" {
+ 		return up.k2Install(ctx, progress) // k2_kinds.go
+ 	}
+@@ -287,6 +294,11 @@ func (up *Update) Install(ctx context.Context, progress func(done, total int64))
+ 	if err := verifyApp(c, newApp, up.Version); err != nil {
+ 		return err
+ 	}
++	if guard {
++		if err := verifyOneBotBundle(c, newApp, up.Version); err != nil {
++			return err
++		}
++	}
+ 	pid := u.Pid
+ 	if pid == 0 {
+ 		pid = os.Getpid()
