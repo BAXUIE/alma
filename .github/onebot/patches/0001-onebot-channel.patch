@@ -1,104 +1,39 @@
 diff --git a/bin/alma b/bin/alma
-index 75b9f29e6fd12956722e5b886b9807cd7bcb599d..4d05cf9ece870597a0859dfb6213b5ce9aa37eec 100755
+index ac72c452c..f3a0b8c96 100755
 --- a/bin/alma
 +++ b/bin/alma
-@@ -1063,11 +1063,11 @@ function truncate(str, len = 60) {
-  * "delivered" into the void, so refuse a value that resolves to a thread and
-  * warn on anything that does not look like a Telegram target.
+@@ -1084,3 +1084,3 @@ function truncate(str, len = 60) {
   */
 -const CRON_DELIVERY_PLATFORMS = ['telegram', 'discord', 'weixin', 'feishu', 'lark', 'dingtalk'];
 +const CRON_DELIVERY_PLATFORMS = ['telegram', 'discord', 'weixin', 'feishu', 'lark', 'dingtalk', 'onebot'];
  
- async function validateDeliverTo(value, platform = 'telegram') {
-     if (!CRON_DELIVERY_PLATFORMS.includes(platform)) {
--        console.error('❌ --delivery-platform must be telegram, discord, weixin, feishu, lark or dingtalk');
-+        console.error('❌ --delivery-platform must be telegram, discord, weixin, feishu, lark, dingtalk or onebot');
-         process.exit(1);
-     }
-     try {
-@@ -1856,7 +1856,7 @@ Usage:
- 
-   alma send <photo|file|audio|video|voice> [--chat <id> | --thread <id>] <path> [caption]   Send a file to a chat or thread
+@@ -1942,3 +1942,3 @@ Usage:
    alma send widget "/absolute/path/widget.html" [title]   In a herdr pane: a live page drawn in the user's Alma chat
 -  alma send text [--platform weixin|telegram|discord|feishu|lark|dingtalk] [--chat <id>] "<text>"   Send text as is to a channel chat (--file <path|-> for a file or stdin)
 +  alma send text [--platform weixin|telegram|discord|feishu|lark|dingtalk|onebot] [--chat <id>] "<text>"   Send text as is to a channel chat (--file <path|-> for a file or stdin)
-   alma chat <list|history|search>      Telegram chats Alma is in
-   alma group <list|history|search|send|send-photo> ...   Telegram group chats
-   alma discord <servers|list|history|send|send-photo|send-file|dm|sticker|delete> ...   Discord channels
-@@ -10916,7 +10916,7 @@ Without --squad: the squad of the project this folder is in.`;
-                 console.error('  --thread-id ID         (main mode) the Alma thread to run in — ALMA_THREAD_ID of the current conversation');
-                 console.error('  --bot SLUG             a routine of that bot: it wakes the bot (its soul, memory, model) and posts in');
+   alma send chats [--json]   The chats of plugins' channels, by the address --chat and cron's --deliver-to take
+@@ -11120,3 +11120,3 @@ Without --squad: the squad of the project this folder is in.`;
                  console.error('                         the bot\'s DM, or --deliver-to one of its channels. A bot\'s own turn defaults to itself.');
 -                console.error('  --delivery-platform telegram|discord|weixin|feishu|lark|dingtalk   external delivery channel (default: telegram)');
 +                console.error('  --delivery-platform telegram|discord|weixin|feishu|lark|dingtalk|onebot   external delivery channel (default: telegram)');
                  console.error('  --deliver-to CHAT_ID   send to an explicitly authorized external target; Telegram chat/group id or Discord channel id,');
-                 console.error('                         WeChat user id, i.e. ALMA_CHAT_ID when a channel message triggered this turn. NOT an Alma thread id.');
-                 console.error('  --via-agent            (isolated) give the result to your personal agent, which decides with your');
-@@ -10960,7 +10960,7 @@ Without --squad: the squad of the project this folder is in.`;
-                 else if (args[i] === '--delivery-platform') {
-                     const platform = args[++i];
-                     if (!CRON_DELIVERY_PLATFORMS.includes(platform)) {
--                        console.error('❌ --delivery-platform must be telegram, discord, weixin, feishu, lark or dingtalk');
-+                        console.error('❌ --delivery-platform must be telegram, discord, weixin, feishu, lark, dingtalk or onebot');
-                         process.exit(1);
-                     }
-                     body.payload.deliveryPlatform = platform;
-@@ -10985,7 +10985,7 @@ Without --squad: the squad of the project this folder is in.`;
-                 }
-             }
-             if (body.payload.deliveryPlatform && !CRON_DELIVERY_PLATFORMS.includes(body.payload.deliveryPlatform)) {
--                console.error('❌ --delivery-platform must be telegram, discord, weixin, feishu, lark or dingtalk');
-+                console.error('❌ --delivery-platform must be telegram, discord, weixin, feishu, lark, dingtalk or onebot');
-                 process.exit(1);
-             }
-             if (body.payload.viaAgent && body.payload.deliverTo) {
-@@ -11043,7 +11043,7 @@ Without --squad: the squad of the project this folder is in.`;
-                 } else if (args[i] === '--delivery-platform') {
-                     const platform = args[++i];
-                     if (!CRON_DELIVERY_PLATFORMS.includes(platform)) {
--                        console.error('❌ --delivery-platform must be telegram, discord, weixin, feishu, lark or dingtalk');
-+                        console.error('❌ --delivery-platform must be telegram, discord, weixin, feishu, lark, dingtalk or onebot');
-                         process.exit(1);
-                     }
-                     patch.payload.deliveryPlatform = platform;
-@@ -11062,7 +11062,7 @@ Without --squad: the squad of the project this folder is in.`;
-                 else if (args[i] === '--timeout' && args[i + 1] !== undefined) patch.payload.timeoutSeconds = parseCronTimeout(args[++i]);
-             }
-             if (patch.payload.deliveryPlatform && !CRON_DELIVERY_PLATFORMS.includes(patch.payload.deliveryPlatform)) {
--                console.error('❌ --delivery-platform must be telegram, discord, weixin, feishu, lark or dingtalk');
-+                console.error('❌ --delivery-platform must be telegram, discord, weixin, feishu, lark, dingtalk or onebot');
-                 process.exit(1);
-             }
-             if (patch.payload.viaAgent && patch.payload.deliverTo) {
-@@ -12672,7 +12672,7 @@ Without --squad: the squad of the project this folder is in.`;
-         // (Discord: smithereens — a WeChat notice had to go through a cron
-         // job, which the model rewrote).
+@@ -12889,3 +12889,3 @@ Without --squad: the squad of the project this folder is in.`;
          const usage = () => {
 -            console.error('Usage: alma send text [--platform weixin|telegram|discord|feishu|lark|dingtalk] [--chat <chatId>] "<text>"');
 +            console.error('Usage: alma send text [--platform weixin|telegram|discord|feishu|lark|dingtalk|onebot] [--chat <chatId>] "<text>"');
              console.error('       alma send text [--platform p] [--chat <chatId>] --file <path|->   (the text from a file, or stdin)');
-             console.error('--chat defaults to ALMA_CHAT_ID (set when a channel message started this turn). For WeChat it is the user id (…@im.wechat).');
-             console.error('--platform defaults to the platform the chat id is linked to; a …@im.wechat id is WeChat.');
-@@ -12716,8 +12716,8 @@ Without --squad: the squad of the project this folder is in.`;
-             process.exit(1);
-         }
+@@ -12934,4 +12934,4 @@ Without --squad: the squad of the project this folder is in.`;
          const p = platform.trim().toLowerCase();
--        if (p && !['weixin', 'wechat', 'telegram', 'discord', 'feishu', 'lark', 'dingtalk'].includes(p)) {
--            console.error(`❌ Unknown platform: ${platform}. Use weixin, telegram, discord, feishu, lark or dingtalk.`);
-+        if (p && !['weixin', 'wechat', 'telegram', 'discord', 'feishu', 'lark', 'dingtalk', 'onebot'].includes(p)) {
-+            console.error(`❌ Unknown platform: ${platform}. Use weixin, telegram, discord, feishu, lark, dingtalk or onebot.`);
+-        if (p && !['weixin', 'wechat', 'telegram', 'discord', 'feishu', 'lark', 'dingtalk'].includes(p) && !PLUGIN_CHANNEL.test(platform.trim())) {
+-            console.error(`❌ Unknown platform: ${platform}. Use weixin, telegram, discord, feishu, lark or dingtalk; a plugin's chat goes in --chat alone (\`alma send chats\`).`);
++        if (p && !['weixin', 'wechat', 'telegram', 'discord', 'feishu', 'lark', 'dingtalk', 'onebot'].includes(p) && !PLUGIN_CHANNEL.test(platform.trim())) {
++            console.error(`❌ Unknown platform: ${platform}. Use weixin, telegram, discord, feishu, lark, dingtalk, onebot; a plugin's chat goes in --chat alone (\`alma send chats\`).`);
              process.exit(1);
-         }
-         let resp;
-@@ -12782,7 +12782,7 @@ Without --squad: the squad of the project this folder is in.`;
-         if (!subcmd || (!actualFilePath && !(isVoice && voiceText))) {
-             console.error('Usage: alma send <photo|file|audio|video|voice|widget> [--chat <chatId> | --thread <threadId>] <filePath> [caption]');
+@@ -13000,3 +13000,3 @@ Without --squad: the squad of the project this folder is in.`;
              console.error('       alma send widget "/absolute/path/widget.html" [title]   (a live page in the herdr chat)');
 -            console.error('       alma send text [--platform weixin|telegram|discord|feishu|lark|dingtalk] [--chat <chatId>] "<text>"   (the text as is)');
 +            console.error('       alma send text [--platform weixin|telegram|discord|feishu|lark|dingtalk|onebot] [--chat <chatId>] "<text>"   (the text as is)');
              console.error('       alma send voice [--thread <threadId>] --text "words to say"   (read out with your voice, GUI threads)');
-             console.error('Goes to the chat the message came from: the Alma conversation, or the channel (ALMA_THREAD_ID / ALMA_CHAT_ID, set by Alma during tool execution).');
-             process.exit(1);
 diff --git a/desktop-native/internal/api/settings_channels.go b/desktop-native/internal/api/settings_channels.go
 index 4c8b31ed5..6aecbd8d7 100644
 --- a/desktop-native/internal/api/settings_channels.go
@@ -2096,49 +2031,31 @@ index 33ef55393f8cc7d85ec4924ae0050f969af9b0d3..de759402d3954377b8eb8f001ad2dca2
  		httpx.Error(w, r, http.StatusBadRequest, "Invalid platform")
  		return nil
 diff --git a/server-go/internal/chatsend/chatsend.go b/server-go/internal/chatsend/chatsend.go
-index 6a93ecef06123f21e4d5bd2d9ec30dcd2fbae8ea..b12883f06731632eeddcf3c3e3f5043c0dd7e045 100644
+index 02bc0e42b..a528f0114 100644
 --- a/server-go/internal/chatsend/chatsend.go
 +++ b/server-go/internal/chatsend/chatsend.go
-@@ -65,6 +65,9 @@ type Service struct {
- 	// Dingtalk sends to DingTalk (yetone/alma-releases#960): the robot is
- 	// Go's alone, so its answer is final.
- 	Dingtalk func(ctx context.Context, req *jsonx.Object) (out *jsonx.Object, ok bool)
+@@ -71,2 +71,5 @@ type Service struct {
+ 	Plugin func(ctx context.Context, channel, chat, text string, files []pluginchannels.File) error
 +	// Onebot sends to a OneBot v11 chat ("u:<qq>" / "g:<group>"): the
 +	// channel is Go's alone, so its answer is final.
 +	Onebot func(ctx context.Context, req *jsonx.Object) (out *jsonx.Object, ok bool)
  }
- 
- // kinds are the routes.
-@@ -92,7 +95,7 @@ func (s *Service) Register(r *router.Registry) {
- }
- 
+@@ -98,3 +101,3 @@ func (s *Service) Register(r *router.Registry) {
  // platforms are the ones a send-text may name.
 -var platforms = map[string]bool{"telegram": true, "discord": true, "feishu": true, "lark": true, "weixin": true, "dingtalk": true}
 +var platforms = map[string]bool{"telegram": true, "discord": true, "feishu": true, "lark": true, "weixin": true, "dingtalk": true, "onebot": true}
  
- // POST /api/chat/:chatId/send-text: {text, platform?} sends the text as it
- // is (no model, no file; newlines kept) — `alma send text`. A WeChat chat
-@@ -120,7 +123,7 @@ func (s *Service) text(w http.ResponseWriter, r *http.Request, raw []byte, over
- 		platform = "weixin"
- 	}
+@@ -128,3 +131,3 @@ func (s *Service) text(w http.ResponseWriter, r *http.Request, raw []byte, over
  	if platform != "" && !platforms[platform] {
--		httpx.Error(w, r, http.StatusBadRequest, "Unknown platform: use telegram, discord, feishu, lark, weixin or dingtalk")
-+		httpx.Error(w, r, http.StatusBadRequest, "Unknown platform: use telegram, discord, feishu, lark, weixin, dingtalk or onebot")
+-		httpx.Error(w, r, http.StatusBadRequest, "Unknown platform: use telegram, discord, feishu, lark, weixin, dingtalk or a plugin's channel (plugin:<plugin>:<channel>)")
++		httpx.Error(w, r, http.StatusBadRequest, "Unknown platform: use telegram, discord, feishu, lark, weixin, dingtalk or onebot, or a plugin's channel (plugin:<plugin>:<channel>)")
  		return nil
- 	}
- 	if platform == "" {
-@@ -175,7 +178,7 @@ func Platform(ctx context.Context, db *sql.DB, chatID string) string {
- 	if err := db.QueryRowContext(ctx, platformSQL, chatID).Scan(&v); err == nil {
- 		if p, ok := v.(string); ok {
+@@ -183,3 +186,3 @@ func Platform(ctx context.Context, db *sql.DB, chatID string) string {
  			switch p {
 -			case "discord", "feishu", "lark", "weixin", "dingtalk":
 +			case "discord", "feishu", "lark", "weixin", "dingtalk", "onebot":
  				return p
- 			}
- 		}
-@@ -184,6 +187,12 @@ func Platform(ctx context.Context, db *sql.DB, chatID string) string {
- 	if strings.HasPrefix(chatID, "cid") {
- 		return "dingtalk"
+@@ -192,2 +195,8 @@ func Platform(ctx context.Context, db *sql.DB, chatID string) string {
  	}
 +	// A OneBot chat id with no mapping yet is still OneBot's: the encoded
 +	// "u:<qq>" / "g:<group>" is not a Telegram number, and guessing
@@ -2147,19 +2064,11 @@ index 6a93ecef06123f21e4d5bd2d9ec30dcd2fbae8ea..b12883f06731632eeddcf3c3e3f5043c
 +		return "onebot"
 +	}
  	// A WeChat user id with no mapping yet is still WeChat's: Telegram ids
- 	// are numbers (Discord: smithereens, `alma weixin send-photo`).
- 	if strings.HasSuffix(chatID, "@im.wechat") {
-@@ -200,6 +209,7 @@ var inactive = map[string]string{
- 	"telegram": "Telegram bot not active",
- 	"weixin":   "WeChat bot not active",
+@@ -208,2 +217,3 @@ var inactive = map[string]string{
  	"dingtalk": "DingTalk bot not active",
 +	"onebot":   "OneBot bot not active",
  }
- 
- // telegramChat is `Number(raw)` with the route's `!chatId || isNaN(chatId)`
-@@ -323,6 +333,14 @@ func (s *Service) send(w http.ResponseWriter, r *http.Request, platform string,
- 			out = o
- 		}
+@@ -335,2 +345,10 @@ func (s *Service) send(w http.ResponseWriter, r *http.Request, platform string,
  	}
 +	if platform == "onebot" {
 +		if s.Onebot == nil {
@@ -2170,66 +2079,49 @@ index 6a93ecef06123f21e4d5bd2d9ec30dcd2fbae8ea..b12883f06731632eeddcf3c3e3f5043c
 +		}
 +	}
  	if out == nil {
- 		if s.NodeUp != nil && !s.NodeUp() {
- 			return httpx.ErrDefer // nothing sent: Node answers when it is back
 diff --git a/server-go/internal/chatsend/chatsend_test.go b/server-go/internal/chatsend/chatsend_test.go
-index 5633226aff9d7c6d7f958fd95c0c4175293b6fbc..d57128d5beda60df46a7512527ded6de8d00ad79 100644
+index 5b4f6230a..4f3df6bfd 100644
 --- a/server-go/internal/chatsend/chatsend_test.go
 +++ b/server-go/internal/chatsend/chatsend_test.go
-@@ -224,7 +224,7 @@ func TestText(t *testing.T) {
- 		{"/api/chat/12/send-text", `{}`, "text required"},
- 		{"/api/chat/12/send-text", `{"text":"  \n"}`, "text required"},
+@@ -226,3 +226,3 @@ func TestText(t *testing.T) {
  		{"/api/chat/12/send-text", `{"text":5}`, "text required"},
--		{"/api/chat/12/send-text", `{"text":"hi","platform":"slack"}`, "Unknown platform: use telegram, discord, feishu, lark, weixin or dingtalk"},
-+		{"/api/chat/12/send-text", `{"text":"hi","platform":"slack"}`, "Unknown platform: use telegram, discord, feishu, lark, weixin, dingtalk or onebot"},
+-		{"/api/chat/12/send-text", `{"text":"hi","platform":"slack"}`, "Unknown platform: use telegram, discord, feishu, lark, weixin, dingtalk or a plugin's channel (plugin:<plugin>:<channel>)"},
++		{"/api/chat/12/send-text", `{"text":"hi","platform":"slack"}`, "Unknown platform: use telegram, discord, feishu, lark, weixin, dingtalk or onebot, or a plugin's channel (plugin:<plugin>:<channel>)"},
  		{"/api/chat/abc/send-text", `{"text":"hi"}`, "Invalid chatId"},
- 		{"/api/chat/abc/send-text", `{"text":"hi","platform":"telegram"}`, "Invalid chatId"},
- 	} {
 diff --git a/server-go/internal/cron/service.go b/server-go/internal/cron/service.go
-index fa17e3cb9ae9290abaca626e7024fdd4e8805719..69ade0898455dd404ccaa09eb09e8b67e154a624 100644
+index dafe8e128..9abde4bdc 100644
 --- a/server-go/internal/cron/service.go
 +++ b/server-go/internal/cron/service.go
-@@ -311,10 +311,10 @@ func getDeliveryPlatform(payload any) (string, error) {
- 	if isUndef(p) || p == "telegram" {
- 		return "telegram", nil
+@@ -313,3 +313,3 @@ func getDeliveryPlatform(payload any) (string, error) {
  	}
 -	if p == "discord" || p == "weixin" || p == "feishu" || p == "lark" || p == "dingtalk" {
 +	if p == "discord" || p == "weixin" || p == "feishu" || p == "lark" || p == "dingtalk" || p == "onebot" {
  		return p.(string), nil
+@@ -319,3 +319,3 @@ func getDeliveryPlatform(payload any) (string, error) {
  	}
--	return "", errors.New("deliveryPlatform must be telegram, discord, weixin, feishu, lark or dingtalk")
-+	return "", errors.New("deliveryPlatform must be telegram, discord, weixin, feishu, lark, dingtalk or onebot")
+-	return "", errors.New("deliveryPlatform must be telegram, discord, weixin, feishu, lark, dingtalk or a plugin's channel (plugin:<plugin>:<channel>)")
++	return "", errors.New("deliveryPlatform must be telegram, discord, weixin, feishu, lark, dingtalk, onebot or a plugin's channel (plugin:<plugin>:<channel>)")
  }
- 
- func (s *Service) applyDefaultTimezone(scheduleType any, payload any) *jsonx.Object {
 diff --git a/server-go/internal/cron/service_test.go b/server-go/internal/cron/service_test.go
-index 25d037be85b6b801e151421b0cb234e0ec5598a5..66360cb161596c921532ade6858abe278d757ca6 100644
+index 9d993c757..873d0fc9b 100644
 --- a/server-go/internal/cron/service_test.go
 +++ b/server-go/internal/cron/service_test.go
-@@ -410,6 +410,9 @@ func TestIntervalsAndDurations(t *testing.T) {
- 	if _, err := getDeliveryPlatform(mustParse(t, `{"deliveryPlatform":null}`)); err == nil {
- 		t.Errorf("null platform accepted")
+@@ -415,2 +415,5 @@ func TestIntervalsAndDurations(t *testing.T) {
  	}
 +	if p, err := getDeliveryPlatform(mustParse(t, `{"deliveryPlatform":"onebot"}`)); err != nil || p != "onebot" {
 +		t.Errorf("onebot platform %q %v", p, err)
 +	}
  }
- 
- func TestRunsNewestFirstAndSlice(t *testing.T) {
 diff --git a/server-go/internal/cronops/cronops.go b/server-go/internal/cronops/cronops.go
-index d1f077872b22527d45de6a198e52babad54898ba..0617c5741bb656135dce11e008bef3baef46c923 100644
+index 6b4cd681f..5fe94545b 100644
 --- a/server-go/internal/cronops/cronops.go
 +++ b/server-go/internal/cronops/cronops.go
-@@ -76,6 +76,9 @@ type Ops struct {
- 	// Dingtalk sends to a DingTalk chat (dingtalk.Service.CronSend,
- 	// yetone/alma-releases#960): the robot is Go's alone.
- 	Dingtalk func(ctx context.Context, chatID, text string) error
+@@ -81,2 +81,5 @@ type Ops struct {
+ 	Plugin func(ctx context.Context, channel, chat, text string) error
 +	// Onebot sends to a OneBot v11 chat (onebot.Service.CronSend, the
 +	// encoded "u:<qq>" / "g:<group>"): the channel is Go's alone.
 +	Onebot func(ctx context.Context, chatID, text string) error
  
- 	once  sync.Once
- 	queue chan func()
 diff --git a/server-go/internal/cronops/deliver.go b/server-go/internal/cronops/deliver.go
 index 98922b3cb85d5909cd908108bc30e5b3194184eb..dcb77ae6d4f1278c52fbb3b68ead8c862115e858 100644
 --- a/server-go/internal/cronops/deliver.go
@@ -2269,18 +2161,14 @@ index 98922b3cb85d5909cd908108bc30e5b3194184eb..dcb77ae6d4f1278c52fbb3b68ead8c86
  func (o *Ops) telegramToken(ctx context.Context) (string, error) {
  	if o.Settings == nil {
 diff --git a/server-go/internal/cronops/mainprep.go b/server-go/internal/cronops/mainprep.go
-index 011133d0ba379fcff6981f5eda5c5085365786b8..364ad6bc90d6578777a98138e587e3e6c9fb3dab 100644
+index 5ebfe202d..ec08c423a 100644
 --- a/server-go/internal/cronops/mainprep.go
 +++ b/server-go/internal/cronops/mainprep.go
-@@ -151,7 +151,7 @@ func deliveryPlatform(payload *jsonx.Object) (string, bool) {
- 	if !has || p == "telegram" {
- 		return "telegram", true
+@@ -153,3 +153,3 @@ func deliveryPlatform(payload *jsonx.Object) (string, bool) {
  	}
 -	if p == "discord" || p == "weixin" || p == "dingtalk" { // dingtalk: Go's alone (#960)
 +	if p == "discord" || p == "weixin" || p == "dingtalk" || p == "onebot" { // dingtalk, onebot: Go's alone (#960)
  		return p.(string), true
- 	}
- 	return "", false
 diff --git a/server-go/internal/cronops/onebot_test.go b/server-go/internal/cronops/onebot_test.go
 new file mode 100644
 index 0000000000000000000000000000000000000000..2ddb3def4b27b888731d7abb4a2398eb2410f0fa
@@ -7734,18 +7622,18 @@ index 0000000000000000000000000000000000000000..a4d1962a71b93751a4f396292094b8a7
 +	return true
 +}
 diff --git a/server-go/internal/server/server.go b/server-go/internal/server/server.go
-index 9aaf20ba4..fdcc0a530 100644
+index 4f96b4b01..574279990 100644
 --- a/server-go/internal/server/server.go
 +++ b/server-go/internal/server/server.go
 @@ -112,2 +112,3 @@ import (
  	"github.com/yetone/alma/server-go/internal/nodechild"
 +	"github.com/yetone/alma/server-go/internal/onebot"
  	"github.com/yetone/alma/server-go/internal/ownports"
-@@ -261,2 +262,3 @@ type Server struct {
+@@ -263,2 +264,3 @@ type Server struct {
  	Dingtalk      *dingtalk.Service               // the DingTalk robot (yetone/alma-releases#960): Go's alone
 +	Onebot        *onebot.Service                 // the OneBot v11 channel: Go's alone
  	Crystal       *crystal.Service                // 结晶 routes and turn-end extractor (B21)
-@@ -1872,2 +1874,14 @@ func New(cfg Config) *Server {
+@@ -1880,2 +1882,14 @@ func New(cfg Config) *Server {
  	s.Dingtalk.Register(r)
 +	// The OneBot v11 channel (a forward-WebSocket client to an
 +	// implementation such as llbot). Node has none, so its routes always
@@ -7760,15 +7648,15 @@ index 9aaf20ba4..fdcc0a530 100644
 +	})
 +	s.Onebot.Register(r)
  	{
-@@ -1879,5 +1893,6 @@ func New(cfg Config) *Server {
+@@ -1887,5 +1901,6 @@ func New(cfg Config) *Server {
  			s.Dingtalk.SettingsWritten(previous, current)
 +			s.Onebot.SettingsWritten(previous, current)
  		}
  	}
--	(&chatsend.Service{DB: s.DB, Send: s.Bridge.ChatSend, NodeUp: func() bool { return s.Child.Addr() != "" }, Weixin: s.chatSendWeixin, Feishu: s.chatSendFeishu, Discord: s.chatSendDiscord, Telegram: s.chatSendTelegram, Dingtalk: s.Dingtalk.ChatSend}).Register(r) // B93
-+	(&chatsend.Service{DB: s.DB, Send: s.Bridge.ChatSend, NodeUp: func() bool { return s.Child.Addr() != "" }, Weixin: s.chatSendWeixin, Feishu: s.chatSendFeishu, Discord: s.chatSendDiscord, Telegram: s.chatSendTelegram, Dingtalk: s.Dingtalk.ChatSend, Onebot: s.Onebot.ChatSend}).Register(r) // B93
+-	(&chatsend.Service{DB: s.DB, Send: s.Bridge.ChatSend, NodeUp: func() bool { return s.Child.Addr() != "" }, Weixin: s.chatSendWeixin, Feishu: s.chatSendFeishu, Discord: s.chatSendDiscord, Telegram: s.chatSendTelegram, Dingtalk: s.Dingtalk.ChatSend, Plugin: s.pluginChatPush}).Register(r) // B93
++	(&chatsend.Service{DB: s.DB, Send: s.Bridge.ChatSend, NodeUp: func() bool { return s.Child.Addr() != "" }, Weixin: s.chatSendWeixin, Feishu: s.chatSendFeishu, Discord: s.chatSendDiscord, Telegram: s.chatSendTelegram, Dingtalk: s.Dingtalk.ChatSend, Plugin: s.pluginChatPush, Onebot: s.Onebot.ChatSend}).Register(r) // B93
  	// G23: an idle lazy Node holds no send_voice callback (it runs no turn), so
-@@ -1923,3 +1938,13 @@ func New(cfg Config) *Server {
+@@ -1931,3 +1946,13 @@ func New(cfg Config) *Server {
  			feishuSvc.Local = s.FeishuBrain
 -			s.Settings.AfterWrite = s.FeishuBrain.SettingsWritten
 +			// Chained like every other AfterWrite wrapper: a bare
@@ -7783,11 +7671,11 @@ index 9aaf20ba4..fdcc0a530 100644
 +				s.FeishuBrain.SettingsWritten(previous, current)
 +			}
  		}
-@@ -2373,2 +2398,3 @@ func New(cfg Config) *Server {
- 			ops.Dingtalk = s.Dingtalk.CronSend // #960: Go's alone
+@@ -2385,2 +2410,3 @@ func New(cfg Config) *Server {
+ 			}
 +			ops.Onebot = s.Onebot.CronSend     // the OneBot channel: Go's alone
  			ops.Feishu = s.cronSendFeishu
-@@ -2946,2 +2972,7 @@ func (s *Server) Run(ctx context.Context) error {
+@@ -2958,2 +2984,7 @@ func (s *Server) Run(ctx context.Context) error {
  	}()
 +	go func() { // the OneBot channel, when it is set up
 +		if s.goReady(ctx) == nil {
@@ -7795,7 +7683,7 @@ index 9aaf20ba4..fdcc0a530 100644
 +		}
 +	}()
  	if s.raftGo() {
-@@ -3116,2 +3147,5 @@ func (s *Server) stopServices(budget time.Duration) {
+@@ -3131,2 +3162,5 @@ func (s *Server) stopServices(budget time.Duration) {
  	}
 +	if s.Onebot != nil {
 +		stop("onebot", s.Onebot.Close)

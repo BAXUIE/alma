@@ -1,13 +1,13 @@
 diff --git a/package.json b/package.json
-index 25bc32376..a0c2f6714 100644
+index 56bd3bc4a..f6dd41cc4 100644
 --- a/package.json
 +++ b/package.json
 @@ -1,7 +1,7 @@
  {
    "name": "alma",
    "private": true,
--  "version": "0.4.3123",
-+  "version": "0.4.3123-onebot.6",
+-  "version": "0.4.3142",
++  "version": "0.4.3142-onebot.6",
    "packageManager": "pnpm@10.14.0",
    "type": "module",
    "description": "AI agent harness and herdr GUI client for desktop and mobile",
