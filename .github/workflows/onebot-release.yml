@@ -3,7 +3,7 @@ name: OneBot fork · candidate build
 # Build and release for the OneBot fork: scheduled auto-tracking + manual dispatch.
 #
 # Triggers
-#   * schedule: every day at 06:00 and 18:00 Asia/Shanghai (UTC 22:00 / 10:00).
+#   * schedule: every day at 06:17 and 18:17 Asia/Shanghai (UTC 22:17 / 10:17).
 #     A scheduled run takes NO inputs: it always resolves the numerically latest
 #     stable vX.Y.Z tag of the official repository, locks that tag's peeled sha
 #     for the whole run, and — only after every gate passed — signs the Windows
@@ -67,11 +67,13 @@ name: OneBot fork · candidate build
 on:
   schedule:
     # GitHub cron is UTC. Asia/Shanghai is UTC+8 all year (no DST):
-    #   22:00 UTC = 06:00 Beijing, 10:00 UTC = 18:00 Beijing.
-    # GitHub may start a scheduled run a few minutes late under load; the sha
+    #   22:17 UTC = 06:17 Beijing, 10:17 UTC = 18:17 Beijing.
+    # Off the hour on purpose: GitHub names the top of the hour as its
+    # high-load window, where a scheduled run can be delayed or dropped.
+    # GitHub may still start a scheduled run a few minutes late; the sha
     # is resolved and locked inside the run (upstream job), never assumed.
-    - cron: '0 22 * * *' # 06:00 Asia/Shanghai
-    - cron: '0 10 * * *' # 18:00 Asia/Shanghai
+    - cron: '17 22 * * *' # 06:17 Asia/Shanghai
+    - cron: '17 10 * * *' # 18:17 Asia/Shanghai
   workflow_dispatch:
     inputs:
       upstreamRef:
@@ -153,7 +155,7 @@ jobs:
           # 1) Only two triggers may run this workflow:
           #    - workflow_dispatch: a human pressing "Run workflow" (pinned tag
           #      or "latest"; candidate, draft or stable);
-          #    - schedule: the daily 06:00 / 18:00 Asia/Shanghai auto-tracking
+          #    - schedule: the daily 06:17 / 18:17 Asia/Shanghai auto-tracking
           #      run. A scheduled run takes NO inputs, always builds the latest
           #      stable tag, and is STABLE: after every gate passed it signs
           #      and publishes the latest Release feed.
@@ -164,8 +166,8 @@ jobs:
             schedule)
               trigger="schedule"
               case "${SCHEDULE:-}" in
-                '0 22 * * *'|'0 10 * * *') ;;
-                *) die "unexpected schedule '${SCHEDULE:-}': only the 06:00/18:00 Asia/Shanghai crons may run this workflow" ;;
+                '17 22 * * *'|'17 10 * * *') ;;
+                *) die "unexpected schedule '${SCHEDULE:-}': only the 06:17/18:17 Asia/Shanghai crons may run this workflow" ;;
               esac
               [ -z "${UPSTREAM_REF:-}" ] \
                 || die "scheduled runs take no upstreamRef input; got '$UPSTREAM_REF'"
@@ -177,7 +179,7 @@ jobs:
               RELEASE_CHANNEL="stable"
               echo "trigger: schedule -> upstreamRef=latest, releaseChannel=stable (auto sign + publish latest)"
               ;;
-            *) die "only workflow_dispatch (manual) and the 06:00/18:00 Asia/Shanghai schedule may run this workflow; got '$EVENT_NAME'" ;;
+            *) die "only workflow_dispatch (manual) and the 06:17/18:17 Asia/Shanghai schedule may run this workflow; got '$EVENT_NAME'" ;;
           esac
 
           # 2) Never build a fork release inside the official upstream repository.

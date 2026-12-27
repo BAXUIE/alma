@@ -381,9 +381,11 @@ test('wiring: verify is skipped only by dedup skip and still needs preflight+ups
   assert.match(verify, /TestPrivateRoundTrip/);
 });
 
-test('wiring: schedule keeps both Beijing-time crons and no push/pull_request trigger', () => {
-  assert.match(wfText, /- cron: '0 22 \* \* \*'/);
-  assert.match(wfText, /- cron: '0 10 \* \* \*'/);
+test('wiring: schedule keeps both Beijing-time crons (off the hour) and no push/pull_request trigger', () => {
+  assert.match(wfText, /- cron: '17 22 \* \* \*'/);
+  assert.match(wfText, /- cron: '17 10 \* \* \*'/);
+  // The preflight guard must accept exactly the same crons the workflow declares.
+  assert.match(wfText, /'17 22 \* \* \*'\|'17 10 \* \* \*'\) ;;/);
   const onBlock = wfText.match(/^on:\n([\s\S]*?)^permissions:/m);
   assert.ok(onBlock);
   assert.doesNotMatch(onBlock[1], /^\s+push:/m);
