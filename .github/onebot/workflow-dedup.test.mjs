@@ -364,3 +364,17 @@ test('wiring: verify runs the dedicated self-test before the patch checks', () =
   assert.match(verify, /node --test \.github\/onebot\/workflow-dedup\.test\.mjs/);
   assert.ok(verify.indexOf('workflow-dedup.test.mjs') < verify.indexOf('verify-series'), 'self-test must run before verify-series');
 });
+
+test('wiring: verify and build fetch the pinned manifest baseline tag before verify-series', () => {
+  for (const job of ['verify', 'build']) {
+    const block = jobBlock(job);
+    const fetchIdx = block.indexOf('Ensure the pinned upstream baseline tag is present');
+    const seriesIdx = block.indexOf('release.mjs verify-series');
+    assert.ok(fetchIdx >= 0, `${job}: baseline fetch step missing`);
+    assert.ok(seriesIdx > fetchIdx, `${job}: baseline fetch must run before verify-series`);
+    assert.match(block, /git fetch --no-tags "\$UPSTREAM_URL" "refs\/tags\/\$\{base_tag\}:refs\/tags\/\$\{base_tag\}"/);
+    assert.match(block, /\[ "\$got" = "\$base_commit" \]/);
+    assert.match(block, /series-manifest\.json'\)\.baseTag/);
+    assert.match(block, /series-manifest\.json'\)\.baseCommit/);
+  }
+});

@@ -481,6 +481,34 @@ jobs:
       - name: Workflow self-test · scheduled dedup branches + YAML wiring
         run: node --test .github/onebot/workflow-dedup.test.mjs
 
+      # verify-series requires the manifest's pinned base commit to be present.
+      # The fork's own history may not carry the official tag the manifest pins
+      # (the manifest can move to a newer baseline before that tag is pushed to
+      # the fork), so fetch exactly the manifest's baseTag from the configured
+      # upstream URL when it is missing. The tag must still resolve to the
+      # manifest's baseCommit: a moved tag fails here instead of being built.
+      - name: Ensure the pinned upstream baseline tag is present (fetch if missing)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+          base_tag="$(node -p "require('./.github/onebot/series-manifest.json').baseTag")"
+          base_commit="$(node -p "require('./.github/onebot/series-manifest.json').baseCommit")"
+          [[ "$base_tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] \
+            || { echo "::error title=baseline fetch::manifest baseTag '$base_tag' is not a stable vX.Y.Z tag"; exit 1; }
+          printf '%s' "$base_commit" | grep -qE '^[0-9a-f]{40}$' \
+            || { echo "::error title=baseline fetch::manifest baseCommit is not a 40-hex sha"; exit 1; }
+          if git cat-file -e "${base_tag}^{commit}" 2>/dev/null; then
+            echo "pinned baseline $base_tag already present in the fork checkout"
+          else
+            echo "pinned baseline $base_tag missing from the fork checkout; fetching it from $UPSTREAM_URL"
+            git fetch --no-tags "$UPSTREAM_URL" "refs/tags/${base_tag}:refs/tags/${base_tag}"
+          fi
+          got="$(git rev-parse "${base_tag}^{commit}")"
+          [ "$got" = "$base_commit" ] \
+            || { echo "::error title=baseline fetch::upstream tag $base_tag resolves to $got, the manifest pins $base_commit (tag moved or wrong commit)"; exit 1; }
+          echo "pinned baseline: $base_tag = $got"
+
       # The default branch carries the release machinery only — the patch
       # series, its manifest, the anchors and these workflows. The code tree is
       # derived here: the selected official baseline plus
@@ -668,6 +696,31 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      # Same baseline fetch as the verify job: the pinned manifest tag must be
+      # present (fetched from the configured upstream URL if the fork lacks it)
+      # and must still resolve to the manifest's baseCommit.
+      - name: Ensure the pinned upstream baseline tag is present (fetch if missing)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+          base_tag="$(node -p "require('./.github/onebot/series-manifest.json').baseTag")"
+          base_commit="$(node -p "require('./.github/onebot/series-manifest.json').baseCommit")"
+          [[ "$base_tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] \
+            || { echo "::error title=baseline fetch::manifest baseTag '$base_tag' is not a stable vX.Y.Z tag"; exit 1; }
+          printf '%s' "$base_commit" | grep -qE '^[0-9a-f]{40}$' \
+            || { echo "::error title=baseline fetch::manifest baseCommit is not a 40-hex sha"; exit 1; }
+          if git cat-file -e "${base_tag}^{commit}" 2>/dev/null; then
+            echo "pinned baseline $base_tag already present in the fork checkout"
+          else
+            echo "pinned baseline $base_tag missing from the fork checkout; fetching it from $UPSTREAM_URL"
+            git fetch --no-tags "$UPSTREAM_URL" "refs/tags/${base_tag}:refs/tags/${base_tag}"
+          fi
+          got="$(git rev-parse "${base_tag}^{commit}")"
+          [ "$got" = "$base_commit" ] \
+            || { echo "::error title=baseline fetch::upstream tag $base_tag resolves to $got, the manifest pins $base_commit (tag moved or wrong commit)"; exit 1; }
+          echo "pinned baseline: $base_tag = $got"
 
       # Rebuilds the same tree the gate verified — same baseline, same committed
       # patch series, same pinned identity — and refuses to continue if either
