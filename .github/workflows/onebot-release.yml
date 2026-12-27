@@ -349,6 +349,20 @@ jobs:
   #     yet, or a lookup error all mean "do not skip" so the build retries
   #     (and a failed sign/publish run is retried at the next trigger).
   #
+  #     There is a second, equally strict way to be skipped: a fork commit
+  #     that only changed docs or the schedule time (or any other file that
+  #     is not a build/sign input) must not rebuild a version that is already
+  #     published from the release's fork commit when every build/sign input
+  #     is byte-identical at both commits. It never trusts the version alone:
+  #     the published release must name this exact upstream sha, carry the
+  #     expected patch-version tag and assets, and the patch series,
+  #     series-manifest.json, compat-anchors.json, release.mjs and the
+  #     workflow's verify/build/sign/release jobs must hash the same at the
+  #     release's fork commit (targetCommitish) and at github.sha. Any
+  #     missing evidence means "do not skip" (the build retries). The
+  #     workflow self-test file (workflow-dedup.test.mjs) is a gate test, not
+  #     a build/sign input, so it is not part of the fingerprint.
+  #
   #     This job is the only place with actions: read (read-only) — to list
   #     runs/artifacts and download the candidate manifest. No write scope is
   #     added anywhere; signing and release-draft are untouched.
@@ -511,6 +525,139 @@ jobs:
               fi
             done < "$tmp/arts.tsv"
           done < "$tmp/runs.top.tsv"
+
+          # 5) Input-equivalent published release. A fork commit that only
+          #    changed docs or the schedule time (or any other file that is
+          #    not a build/sign input) must not rebuild a version that is
+          #    already published from the release's fork commit when every
+          #    build/sign input is byte-identical at both commits. Never
+          #    trusts the version alone: the release must name this exact
+          #    upstream sha, carry the expected patch-version tag and its
+          #    assets, and the patch series, manifest, anchors, release.mjs
+          #    and the workflow verify/build/sign/release jobs must hash the
+          #    same at the release's targetCommitish and at github.sha. Any
+          #    missing evidence leaves skip=false (rebuild, the old path).
+          #    The workflow self-test file is a gate test, not a build/sign
+          #    input, and is deliberately not fingerprinted.
+          if [ "$skip" != "true" ] && [ "$rel_ok" = "true" ]; then
+            expected_tag=""
+            if gh api "repos/$THIS_REPO/contents/.github/onebot/series-manifest.json?ref=$FORK_SHA" \
+                 -H "Accept: application/vnd.github.raw" > "$tmp/manifest.json" 2>/dev/null; then
+              expected_tag="$(python3 - "$tmp/manifest.json" "$UPSTREAM_TAG" <<'PY'
+          import json, re, sys
+          try:
+              m = json.load(open(sys.argv[1], encoding="utf-8"))
+          except Exception:
+              sys.exit(1)
+          base = str(m.get("patchBaseVersion") or "")
+          full = str(m.get("patchVersion") or "")
+          if not base or not full.startswith(base) or full == base:
+              sys.exit(1)
+          suffix = full[len(base):]
+          if not re.match(r"^-onebot\.[0-9]+$", suffix):
+              sys.exit(1)
+          up = sys.argv[2][1:] if sys.argv[2].startswith("v") else sys.argv[2]
+          if not re.match(r"^[0-9]+\.[0-9]+\.[0-9]+$", up):
+              sys.exit(1)
+          print("v" + up + suffix)
+          PY
+              )" || expected_tag=""
+            fi
+
+            rel_sha=""
+            if [ -n "$expected_tag" ] && gh release view "$expected_tag" --repo "$THIS_REPO" \
+                 --json tagName,isDraft,isPrerelease,targetCommitish,body,assets \
+                 > "$tmp/release.json" 2>/dev/null; then
+              rel_sha="$(python3 - "$tmp/release.json" "$expected_tag" "$UPSTREAM_TAG" "$UPSTREAM_SHA" <<'PY'
+          import json, sys
+          try:
+              r = json.load(open(sys.argv[1], encoding="utf-8"))
+          except Exception:
+              sys.exit(1)
+          tag, upstream_tag, upstream_sha = sys.argv[2], sys.argv[3], sys.argv[4]
+          if r.get("tagName") != tag or r.get("isDraft") is not False or r.get("isPrerelease") is not False:
+              sys.exit(1)
+          if f"Built on official upstream `{upstream_tag}` (`{upstream_sha}`)" not in str(r.get("body") or ""):
+              sys.exit(1)
+          version = tag[1:] if tag.startswith("v") else tag
+          sizes = {str(a.get("name") or ""): int(a.get("size") or 0) for a in (r.get("assets") or [])}
+          for name in (f"alma-{version}-win-x64.zip", "latest.yml", "SHA256SUMS.txt"):
+              if sizes.get(name, 0) <= 0:
+                  sys.exit(1)
+          sha = str(r.get("targetCommitish") or "")
+          if len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
+              sys.exit(1)
+          print(sha)
+          PY
+              )" || rel_sha=""
+            fi
+
+            # The release's fork commit must be this commit or an ancestor of it.
+            if [ -n "$rel_sha" ]; then
+              cmp="$(gh api "repos/$THIS_REPO/compare/$rel_sha...$FORK_SHA" --jq '.status' 2>/dev/null | tr -d '"\r\n ' || true)"
+              case "$cmp" in
+                ahead|identical) ;;
+                *) rel_sha="" ;;
+              esac
+            fi
+
+            if [ -n "$rel_sha" ]; then
+              cat > "$tmp/jobs_hash.py" <<'PY'
+          import sys, re, hashlib
+          want = ["verify", "build", "sign", "release-draft", "release-stable"]
+          lines = sys.stdin.buffer.read().decode("utf-8", errors="replace").splitlines()
+          try:
+              start = next(i for i, l in enumerate(lines) if l.rstrip() == "jobs:")
+          except StopIteration:
+              sys.exit(1)
+          blocks, cur, buf = {}, None, []
+          for l in lines[start + 1:]:
+              m = re.match(r"^  ([a-z0-9-]+):\s*$", l)
+              if m:
+                  if cur is not None:
+                      blocks[cur] = "\n".join(buf)
+                  cur, buf = m.group(1), []
+              elif cur is not None:
+                  buf.append(l)
+          if cur is not None:
+              blocks[cur] = "\n".join(buf)
+          if any(w not in blocks for w in want):
+              sys.exit(1)
+          text = "\n".join(blocks[w].rstrip() for w in want)
+          print(hashlib.sha256(text.encode("utf-8")).hexdigest())
+          PY
+
+              fp_of() {
+                local sha="$1" patches anchors relmjs manifest wf wfhash h
+                patches="$(gh api "repos/$THIS_REPO/contents/.github/onebot/patches?ref=$sha" --jq '.[] | [.name,.sha] | @tsv' 2>/dev/null || true)"
+                [ -n "$patches" ] || return 1
+                anchors="$(gh api "repos/$THIS_REPO/contents/.github/onebot/compat-anchors.json?ref=$sha" -H "Accept: application/vnd.github.raw" 2>/dev/null || true)"
+                relmjs="$(gh api "repos/$THIS_REPO/contents/.github/onebot/release.mjs?ref=$sha" -H "Accept: application/vnd.github.raw" 2>/dev/null || true)"
+                manifest="$(gh api "repos/$THIS_REPO/contents/.github/onebot/series-manifest.json?ref=$sha" -H "Accept: application/vnd.github.raw" 2>/dev/null || true)"
+                wf="$(gh api "repos/$THIS_REPO/contents/.github/workflows/onebot-release.yml?ref=$sha" -H "Accept: application/vnd.github.raw" 2>/dev/null || true)"
+                [ -n "$anchors" ] && [ -n "$relmjs" ] && [ -n "$manifest" ] && [ -n "$wf" ] || return 1
+                wfhash="$(printf '%s\n' "$wf" | python3 "$tmp/jobs_hash.py" 2>/dev/null || true)"
+                printf '%s' "$wfhash" | grep -Eq '^[0-9a-f]{64}$' || return 1
+                {
+                  printf '%s\n' "$patches" | LC_ALL=C sort
+                  for h in "$anchors" "$relmjs" "$manifest"; do
+                    printf '%s' "$h" | sha256sum | awk '{print $1}'
+                  done
+                  printf '%s\n' "$wfhash"
+                } | sha256sum | awk '{print $1}'
+              }
+
+              fp_rel="$(fp_of "$rel_sha" || true)"
+              fp_head="$(fp_of "$FORK_SHA" || true)"
+              if printf '%s' "$fp_rel" | grep -Eq '^[0-9a-f]{64}$' && [ "$fp_rel" = "$fp_head" ]; then
+                skip=true
+                prior="$expected_tag"
+                reason="input-equivalent published release $expected_tag built from fork $rel_sha: patch series, manifest, anchors, release.mjs and the workflow verify/build/sign/release jobs are identical at $FORK_SHA; upstream $UPSTREAM_TAG=$UPSTREAM_SHA already published"
+              else
+                reason="published release $expected_tag was built from fork $rel_sha but its build/sign inputs differ from $FORK_SHA (or could not be proven): rebuilding"
+              fi
+            fi
+          fi
 
           echo "dedup: skip=$skip reason=$reason"
           emit
@@ -1572,7 +1719,12 @@ jobs:
             add_fail dedup "$RESULT_DEDUP"
             add_fail verify "$RESULT_VERIFY"
             add_fail build "$RESULT_BUILD"
-            if [ "${CHANNEL:-}" = "draft" ]; then
+            if [ "${DEDUP_SKIP:-false}" = "true" ]; then
+              # dedup skipped verify/build/sign/release — skipped is expected, not blocked
+              add_fail sign "$RESULT_SIGN"
+              add_fail release-draft "$RESULT_DRAFT"
+              add_fail release-stable "$RESULT_STABLE"
+            elif [ "${CHANNEL:-}" = "draft" ]; then
               [ "$RESULT_SIGN" = "success" ] || blocked="$blocked sign($RESULT_SIGN)"
               [ "$RESULT_DRAFT" = "success" ] || blocked="$blocked release-draft($RESULT_DRAFT)"
               add_fail release-stable "$RESULT_STABLE"
@@ -1596,9 +1748,9 @@ jobs:
             elif [ "${DEDUP_SKIP:-false}" = "true" ]; then
               echo "### SKIPPED by dedup — this version is already built and published"
               echo ""
-              echo "- scheduled run: an earlier successful run at the same fork sha and the same upstream immutable sha already has an unexpired candidate, and a published release exists for this upstream version"
+              echo "- scheduled run: a published release for this upstream version already exists and dedup proved this run is redundant (an unexpired candidate at the same fork sha, or byte-identical build/sign inputs since the release's fork commit)"
               echo "- dedup: ${DEDUP_REASON:-n/a}"
-              echo "- prior run: #${DEDUP_PRIOR_RUN:-n/a}"
+              echo "- prior run / release: ${DEDUP_PRIOR_RUN:-n/a}"
               echo "- nothing was rebuilt, uploaded, signed, drafted, published or installed by this run"
             else
               if [ "${CHANNEL:-}" = "draft" ]; then

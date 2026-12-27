@@ -90,6 +90,33 @@ case "$args" in
     art="\${args#*actions/artifacts/}"; art="\${art%%/*}"
     cat "$CASE_DIR/art-$art.zip" 2>/dev/null
     ;;
+  *"release view"*)
+    if [ -f "$CASE_DIR/fail-release-view" ]; then echo "gh: simulated release view failure" >&2; exit 1; fi
+    cat "$CASE_DIR/release-view.json" 2>/dev/null || exit 1
+    ;;
+  *"/compare/"*)
+    cat "$CASE_DIR/compare.txt" 2>/dev/null || exit 1
+    ;;
+  *"contents/.github/onebot/patches?ref="*)
+    ref="\${args##*ref=}"; ref="\${ref%% *}"
+    cat "$CASE_DIR/in-patches-$ref.tsv" 2>/dev/null || exit 1
+    ;;
+  *"contents/.github/onebot/compat-anchors.json?ref="*)
+    ref="\${args##*ref=}"; ref="\${ref%% *}"
+    cat "$CASE_DIR/in-anchors-$ref.json" 2>/dev/null || exit 1
+    ;;
+  *"contents/.github/onebot/release.mjs?ref="*)
+    ref="\${args##*ref=}"; ref="\${ref%% *}"
+    cat "$CASE_DIR/in-releasemjs-$ref.txt" 2>/dev/null || exit 1
+    ;;
+  *"contents/.github/onebot/series-manifest.json?ref="*)
+    ref="\${args##*ref=}"; ref="\${ref%% *}"
+    cat "$CASE_DIR/in-manifest-$ref.json" 2>/dev/null || exit 1
+    ;;
+  *"contents/.github/workflows/onebot-release.yml?ref="*)
+    ref="\${args##*ref=}"; ref="\${ref%% *}"
+    cat "$CASE_DIR/in-workflow-$ref.yml" 2>/dev/null || exit 1
+    ;;
   *)
     echo "unexpected gh call: $args" >&2
     exit 2
@@ -132,7 +159,7 @@ function pastIso(days = 1) {
   return new Date(Date.now() - days * 86400 * 1000).toISOString().replace(/\.\d+Z$/, 'Z');
 }
 
-function runDedup({ event = 'schedule', runs = [], artifacts = {}, zips = {}, failRuns = false, releases = PUBLISHED, failReleases = false } = {}) {
+function runDedup({ event = 'schedule', runs = [], artifacts = {}, zips = {}, failRuns = false, releases = PUBLISHED, failReleases = false, releaseView = null, compareStatus = null, inputs = null, failReleaseView = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wf-dedup-'));
   const bin = path.join(dir, 'bin');
   fs.mkdirSync(bin);
@@ -141,6 +168,18 @@ function runDedup({ event = 'schedule', runs = [], artifacts = {}, zips = {}, fa
   fs.writeFileSync(path.join(dir, 'dedup.sh'), DEDUP_SCRIPT + '\n', 'utf8');
   fs.writeFileSync(path.join(dir, 'releases.json'), JSON.stringify(releases), 'utf8');
   if (failReleases) fs.writeFileSync(path.join(dir, 'fail-releases'), '1');
+  if (releaseView !== null) fs.writeFileSync(path.join(dir, 'release-view.json'), JSON.stringify(releaseView), 'utf8');
+  if (failReleaseView) fs.writeFileSync(path.join(dir, 'fail-release-view'), '1');
+  if (compareStatus !== null) fs.writeFileSync(path.join(dir, 'compare.txt'), compareStatus + '\n', 'utf8');
+  if (inputs !== null) {
+    for (const [sha, spec] of Object.entries(inputs)) {
+      if (spec.manifest !== undefined) fs.writeFileSync(path.join(dir, `in-manifest-${sha}.json`), spec.manifest, 'utf8');
+      if (spec.anchors !== undefined) fs.writeFileSync(path.join(dir, `in-anchors-${sha}.json`), spec.anchors, 'utf8');
+      if (spec.releaseMjs !== undefined) fs.writeFileSync(path.join(dir, `in-releasemjs-${sha}.txt`), spec.releaseMjs, 'utf8');
+      if (spec.workflow !== undefined) fs.writeFileSync(path.join(dir, `in-workflow-${sha}.yml`), spec.workflow, 'utf8');
+      if (spec.patches !== undefined) fs.writeFileSync(path.join(dir, `in-patches-${sha}.tsv`), spec.patches, 'utf8');
+    }
+  }
   fs.writeFileSync(path.join(dir, 'runs.tsv'),
     runs.map((r) => [r.id, r.head_sha ?? FORK_SHA, r.conclusion ?? 'success'].join('\t')).join('\n') + (runs.length ? '\n' : ''));
   for (const [runId, arts] of Object.entries(artifacts)) {
@@ -184,6 +223,62 @@ function runDedup({ event = 'schedule', runs = [], artifacts = {}, zips = {}, fa
 
 const ART = (id = '501', extra = {}) => ({ id: String(id), name: 'onebot-candidate-0.4.3123-onebot.6-on-v0.4.3123', expired: false, ...extra });
 const PUBLISHED = [{ tagName: 'v0.4.3124-onebot.6', isDraft: false, isPrerelease: false }];
+
+// Fixtures for the second dedup path: an already published release built from
+// a fork commit whose build/sign inputs are byte-identical at github.sha.
+const REL_SHA = 'c'.repeat(40);
+// Fixed fixture manifest: the real manifest follows the upstream baseline, so
+// reading it here would couple these tests to whichever version is pinned now.
+const manifestText = JSON.stringify({
+  schema: 'alma-onebot-series/1',
+  patchVersion: '0.4.3123-onebot.6',
+  patchBaseVersion: '0.4.3123',
+  baseTag: 'v0.4.3123',
+});
+const anchorsText = fs.readFileSync(path.join(here, 'compat-anchors.json'), 'utf8');
+const releaseMjsText = fs.readFileSync(path.join(here, 'release.mjs'), 'utf8');
+const PATCHES_TSV = '0001-onebot.patch\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n';
+
+function releaseView(overrides = {}) {
+  return {
+    tagName: 'v0.4.3124-onebot.6',
+    isDraft: false,
+    isPrerelease: false,
+    targetCommitish: REL_SHA,
+    body: '## OneBot fork release 0.4.3124-onebot.6\n\n' +
+      `Built on official upstream \`v0.4.3124\` (\`${UPSTREAM_SHA}\`) with the pinned\n` +
+      'OneBot patch series, verified tree `72040da7705d3c772fb3e0df6769d173fabdaee5`.\n',
+    assets: [
+      { name: 'alma-0.4.3124-onebot.6-win-x64.zip', size: 314001375 },
+      { name: 'latest.yml', size: 509 },
+      { name: 'SHA256SUMS.txt', size: 178 },
+    ],
+    ...overrides,
+  };
+}
+
+function inputSet(overrides = {}) {
+  return {
+    manifest: manifestText,
+    anchors: anchorsText,
+    releaseMjs: releaseMjsText,
+    workflow: wfText,
+    patches: PATCHES_TSV,
+    ...overrides,
+  };
+}
+
+function runEquivDedup({ rel = {}, head = {}, ...rest } = {}) {
+  return runDedup({
+    runs: [],
+    artifacts: {},
+    zips: {},
+    releaseView: releaseView(),
+    compareStatus: 'ahead',
+    inputs: { [REL_SHA]: inputSet(rel), [FORK_SHA]: inputSet(head) },
+    ...rest,
+  });
+}
 
 test('dedup: manual run is never deduplicated and never calls the API', () => {
   const r = runDedup({ event: 'workflow_dispatch', runs: [{ id: '111' }], artifacts: { 111: [ART()] }, zips: { 501: manifest(UPSTREAM_SHA) } });
@@ -336,6 +431,99 @@ test('dedup: release list lookup error never skips (sign + publish retries) and 
 });
 
 // ---------------------------------------------------------------------------
+// Dedup, second path: input-equivalent published release (docs / schedule-time
+// only commits must not rebuild; anything else still rebuilds).
+// ---------------------------------------------------------------------------
+test('dedup: input-equivalent published release skips a schedule run after a schedule-time-only commit', () => {
+  const wfBefore = wfText.replace("'17 22 * * *'", "'0 22 * * *'");
+  assert.notEqual(wfBefore, wfText, 'fixture must change a cron line');
+  const r = runEquivDedup({ rel: { workflow: wfBefore } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.skip, 'true');
+  assert.equal(r.out.prior_run, 'v0.4.3124-onebot.6');
+  assert.match(r.out.reason, /input-equivalent published release v0\.4\.3124-onebot\.6/);
+});
+
+test('dedup: identical build/sign inputs at both commits skip without a prior candidate artifact', () => {
+  const r = runEquivDedup();
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.skip, 'true');
+});
+
+test('dedup: a change inside a build/sign job is NOT input-equivalent -> rebuilds', () => {
+  const wfChanged = wfText.replace('run: pnpm build:web', 'run: pnpm build:web --changed');
+  assert.notEqual(wfChanged, wfText, 'fixture must change the build job');
+  const r = runEquivDedup({ head: { workflow: wfChanged } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.skip, 'false');
+  assert.match(r.out.reason, /build\/sign inputs differ/);
+});
+
+test('dedup: a changed patch series is NOT input-equivalent -> rebuilds', () => {
+  const r = runEquivDedup({ head: { patches: PATCHES_TSV + '0002-other.patch\tbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n' } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.skip, 'false');
+  assert.match(r.out.reason, /build\/sign inputs differ/);
+});
+
+test('dedup: a changed release.mjs or compat anchors is NOT input-equivalent -> rebuilds', () => {
+  for (const head of [{ releaseMjs: releaseMjsText + '\n// changed\n' }, { anchors: anchorsText + ' ' }]) {
+    const r = runEquivDedup({ head });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.out.skip, 'false');
+  }
+});
+
+test('dedup: release body naming another upstream sha does not skip', () => {
+  const r = runEquivDedup({ releaseView: releaseView({ body: `Built on official upstream \`v0.4.3124\` (\`${OTHER_SHA}\`)` }) });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.skip, 'false');
+});
+
+test('dedup: a draft or prerelease of the expected tag does not skip', () => {
+  for (const patch of [{ isDraft: true }, { isPrerelease: true }]) {
+    const r = runEquivDedup({ releaseView: releaseView(patch) });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.out.skip, 'false');
+  }
+});
+
+test('dedup: a manifest with another patch suffix expects another tag -> does not skip', () => {
+  const m = JSON.parse(manifestText);
+  m.patchVersion = m.patchBaseVersion + '-onebot.7';
+  const text = JSON.stringify(m);
+  const r = runEquivDedup({ rel: { manifest: text }, head: { manifest: text } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.skip, 'false');
+});
+
+test('dedup: a release missing its assets does not skip', () => {
+  const r = runEquivDedup({ releaseView: releaseView({ assets: [{ name: 'latest.yml', size: 509 }] }) });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.skip, 'false');
+});
+
+test('dedup: a release commit that is not an ancestor of github.sha does not skip', () => {
+  const r = runEquivDedup({ compareStatus: 'diverged' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.skip, 'false');
+});
+
+test('dedup: missing input evidence falls back to the old behaviour (rebuilds)', () => {
+  for (const head of [{ manifest: undefined }, { releaseMjs: undefined }]) {
+    const r = runEquivDedup({ head });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.out.skip, 'false');
+  }
+});
+
+test('dedup: release view lookup failure falls back to rebuild and still succeeds', () => {
+  const r = runEquivDedup({ failReleaseView: true });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.skip, 'false');
+});
+
+// ---------------------------------------------------------------------------
 // Workflow wiring: no write permission added, dedup only gates verify, signing
 // approval and the existing gates stay in place.
 // ---------------------------------------------------------------------------
@@ -451,6 +639,12 @@ test('wiring: summary needs dedup and reports the dedup skip verdict', () => {
   assert.match(summary, /DEDUP_SKIP: \$\{\{ needs\.dedup\.outputs\.skip \}\}/);
   assert.match(summary, /RESULT_STABLE: \$\{\{ needs\.release-stable\.result \}\}/);
   assert.match(summary, /SKIPPED by dedup/);
+});
+
+test('wiring: summary treats a dedup skip as expected, not blocked', () => {
+  const summary = jobBlock('summary');
+  assert.ok(summary.includes('dedup skipped verify/build/sign/release'), 'dedup skip must not be reported as blocked');
+  assert.ok(summary.includes('prior run / release:'));
 });
 
 test('wiring: verify runs the dedicated self-test before the patch checks', () => {
