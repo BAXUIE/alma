@@ -13,13 +13,14 @@ index bb31459a8..a78f92bd5 100644
  	os.Args = append([]string{os.Args[0]}, args...) // mygo relaunches with os.Args[1:]
 diff --git a/desktop-native/internal/app/onebot_button_test.go b/desktop-native/internal/app/onebot_button_test.go
 new file mode 100644
-index 000000000..139c71ad7
+index 000000000..78927a1cb
 --- /dev/null
 +++ b/desktop-native/internal/app/onebot_button_test.go
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,88 @@
 +package app
 +
 +import (
++	"encoding/json"
 +	"github.com/egoist/mygo"
 +	"github.com/yetone/alma/desktop-native/internal/nupdate"
 +	"io"
@@ -30,15 +31,41 @@ index 000000000..139c71ad7
 +	"testing"
 +)
 +
-+type buttonTransport struct{ calls chan string }
++type buttonTransport struct {
++	calls   chan string
++	version string
++}
 +
 +func (b buttonTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 +	b.calls <- r.URL.String()
-+	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("version: 0.4.3067-onebot.5\nproduct: alma-native-onebot\nfiles:\n  - url: alma-win-x64.zip\n    size: 500\n    sha512: abc\n")), Header: http.Header{}}, nil
++	feed := "version: " + b.version + "\nproduct: alma-native-onebot\nfiles:\n  - url: alma-win-x64.zip\n    size: 500\n    sha512: abc\n"
++	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(feed)), Header: http.Header{}}, nil
 +}
++
++// onebotTestVersion reads the release version the tree carries: package.json,
++// rewritten by the synthesized version patch to 0.4.x-onebot.N.
++func onebotTestVersion(t *testing.T) string {
++	t.Helper()
++	b, err := os.ReadFile(filepath.Join("..", "..", "..", "package.json"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	var pkg struct {
++		Version string `json:"version"`
++	}
++	if err := json.Unmarshal(b, &pkg); err != nil {
++		t.Fatal(err)
++	}
++	if !strings.Contains(pkg.Version, "-onebot.") {
++		t.Fatalf("package.json version = %q, want a -onebot.<n> release version", pkg.Version)
++	}
++	return pkg.Version
++}
++
 +func TestOneBotOriginalButton(t *testing.T) {
++	v := onebotTestVersion(t)
 +	old := mygo.App.Version()
-+	mygo.App.SetVersion("0.4.3067-onebot.5")
++	mygo.App.SetVersion(v)
 +	defer mygo.App.SetVersion(old)
 +	t.Setenv(isoUpdEnv, t.TempDir())
 +	if isoUpdConfigured() {
@@ -63,7 +90,7 @@ index 000000000..139c71ad7
 +			t.Fatal("official feed accepted")
 +		}
 +	}
-+	tr := buttonTransport{make(chan string, 4)}
++	tr := buttonTransport{make(chan string, 4), v}
 +	pkgNative = &nupdate.Updater{Config: c, Client: &http.Client{Transport: tr}}
 +	pkgFeedErr = nil
 +	aboutUpd = aboutUpdate{}
@@ -246,15 +273,16 @@ index 000000000..3f77999ea
 +}
 diff --git a/desktop-native/internal/nupdate/onebot_bundle_test.go b/desktop-native/internal/nupdate/onebot_bundle_test.go
 new file mode 100644
-index 000000000..2bad4bd0a
+index 000000000..1d2fbdf9f
 --- /dev/null
 +++ b/desktop-native/internal/nupdate/onebot_bundle_test.go
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,48 @@
 +package nupdate
 +
 +import (
 +	"os"
 +	"path/filepath"
++	"strings"
 +	"testing"
 +)
 +
@@ -263,7 +291,14 @@ index 000000000..2bad4bd0a
 +	if root == "" {
 +		t.Skip("requires unpacked Windows release")
 +	}
-+	v := "0.4.3067-onebot.4"
++	b, err := os.ReadFile(filepath.Join(root, "alma-server", "VERSION"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	v, ok := strings.CutPrefix(strings.TrimSpace(strings.SplitN(string(b), "\n", 2)[0]), "alma-server ")
++	if !ok || !onebotVersion.MatchString(v) {
++		t.Fatalf("alma-server/VERSION = %q, want alma-server <X.Y.Z-onebot.N>", b)
++	}
 +	c, err := Load(root, filepath.Join(root, "Alma.exe"), v)
 +	if err != nil {
 +		t.Fatal(err)

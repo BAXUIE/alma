@@ -100,12 +100,10 @@ index 75b9f29e6fd12956722e5b886b9807cd7bcb599d..4d05cf9ece870597a0859dfb6213b5ce
              console.error('Goes to the chat the message came from: the Alma conversation, or the channel (ALMA_THREAD_ID / ALMA_CHAT_ID, set by Alma during tool execution).');
              process.exit(1);
 diff --git a/desktop-native/internal/api/settings_channels.go b/desktop-native/internal/api/settings_channels.go
-index f22832736495b428592f9c4380a1267356484c02..ca25302eca774619d80004a1348f495a23a6aa4e 100644
+index 4c8b31ed5..6aecbd8d7 100644
 --- a/desktop-native/internal/api/settings_channels.go
 +++ b/desktop-native/internal/api/settings_channels.go
-@@ -448,3 +448,48 @@ func (c *Client) CHTestDingtalk(ctx context.Context, clientID, secret string) (s
- func (c *Client) CHDingtalkRestart(ctx context.Context) error {
- 	return c.wsDo(ctx, http.MethodPost, "/api/dingtalk/restart", nil, nil)
+@@ -480 +480,46 @@ func (c *Client) PluginChannels(ctx context.Context) ([]PluginChannel, error) {
  }
 +
 +// CHOnebotStatus is GET /api/onebot/status: the OneBot v11 forward
@@ -153,18 +151,14 @@ index f22832736495b428592f9c4380a1267356484c02..ca25302eca774619d80004a1348f495a
 +	return c.wsDo(ctx, http.MethodPost, "/api/onebot/restart", nil, nil)
 +}
 diff --git a/desktop-native/internal/app/a2_anchor.go b/desktop-native/internal/app/a2_anchor.go
-index 4d95a63aeca7ce3e075498091116a85f80232b40..69443f2af43178817e7d12c54bbbcc9e8c3a039f 100644
+index c9898b5fe..a332bdd51 100644
 --- a/desktop-native/internal/app/a2_anchor.go
 +++ b/desktop-native/internal/app/a2_anchor.go
-@@ -24,7 +24,7 @@ var a2Anc struct {
- const a2AncFor = 2 * time.Second
- 
+@@ -26,3 +26,3 @@ const a2AncFor = 2 * time.Second
  // a2ChannelAnchors are routeChannelAnchor's sub-tabs.
--var a2ChannelAnchors = map[string]bool{"telegram": true, "discord": true, "feishu": true, "lark": true, "weixin": true, "dingtalk": true, "email": true}
-+var a2ChannelAnchors = map[string]bool{"telegram": true, "discord": true, "feishu": true, "lark": true, "weixin": true, "dingtalk": true, "onebot": true, "email": true}
+-var a2ChannelAnchors = map[string]bool{"telegram": true, "discord": true, "feishu": true, "lark": true, "weixin": true, "dingtalk": true, "email": true, chPluginTab: true}
++var a2ChannelAnchors = map[string]bool{"telegram": true, "discord": true, "feishu": true, "lark": true, "weixin": true, "dingtalk": true, "onebot": true, "email": true, chPluginTab: true}
  
- // a2TakeAnchor consumes a.settingsAnchor once the tab it belongs to draws.
- func (a *App) a2TakeAnchor(c *ui.Context, tab string) {
 diff --git a/desktop-native/internal/app/ch_onebot_pr5_test.go b/desktop-native/internal/app/ch_onebot_pr5_test.go
 new file mode 100644
 index 0000000000000000000000000000000000000000..54c9b675a3ad235127a4e05bdb613d171fe27de9
@@ -320,28 +314,18 @@ index 107da1fa75e1171d17dbd944d57890c9e0de837a..d0db29f1c023b48beb8434cd3c5a4ee6
  			sh.frames(20)
  			save(sh, "ch-"+tab+"-"+mode)
 diff --git a/desktop-native/internal/app/settings_channels.go b/desktop-native/internal/app/settings_channels.go
-index c4f812a8429b9759b3442486caf39e980b670adf..e80d38770e21e723b642f20555610d5ac6f134ef 100644
+index 4667c7e54..d78367ff9 100644
 --- a/desktop-native/internal/app/settings_channels.go
 +++ b/desktop-native/internal/app/settings_channels.go
-@@ -61,6 +61,7 @@ type chState struct {
- 	wx chWeixinState
- 	rf chRaftState
+@@ -63,2 +63,3 @@ type chState struct {
  	dt chDingtalkState
 +	ob chOnebotState
  	em chEmailState
- }
- 
-@@ -93,6 +94,7 @@ var chDefaults = map[string]map[string]any{
- 	"weixin":   {"enabled": false, "defaultModel": ""},
- 	"raft":     {"enabled": false, "credential": "", "defaultModel": ""},
+@@ -96,2 +97,3 @@ var chDefaults = map[string]map[string]any{
  	"dingtalk": {"enabled": false, "clientId": "", "clientSecret": "", "defaultModel": "", "allowlistOnly": false, "allowedUserIds": []any{}, "allowedChatIds": []any{}},
 +	"onebot":   {"enabled": false, "wsUrl": "", "proxyUrl": "", "accessToken": "", "selfId": "", "defaultModel": "", "allowedChatIds": []any{}, "masterIds": []any{}, "keyword": "Alma", "commandPrefix": "~", "observeOnly": false, "messageFormat": "array", "mediaBaseUrl": "", "sendFiles": true},
- }
  
- // chStrList is an ID list as the TSX normalises it: an array, or a JSON
-@@ -153,6 +155,15 @@ func chUpdate(s *settingsWindow, section, key string, v any) {
- 	case "dingtalk":
- 		m["allowedUserIds"] = chAnyList(chStrList(m["allowedUserIds"]))
+@@ -158,2 +160,11 @@ func chUpdate(s *settingsWindow, section, key string, v any) {
  		m["allowedChatIds"] = chAnyList(chStrList(m["allowedChatIds"]))
 +	case "onebot":
 +		m["allowedChatIds"] = chAnyList(chStrList(m["allowedChatIds"]))
@@ -353,34 +337,20 @@ index c4f812a8429b9759b3442486caf39e980b670adf..e80d38770e21e723b642f20555610d5a
 +		delete(m, "allowedUserIds")
 +		delete(m, "noMentionChatIds")
  	}
- 	m[key] = v
- 	s.set(section, m)
-@@ -179,6 +190,8 @@ func (a *App) settingsChannels(c *ui.Context, p *theme.Palette) {
- 				a.chWeixin(c, p, st)
- 			case "dingtalk":
+@@ -185,2 +196,4 @@ func (a *App) settingsChannels(c *ui.Context, p *theme.Palette) {
  				a.chDingtalk(c, p, st)
 +			case "onebot":
 +				a.chOnebot(c, p, st)
  			case "raft":
- 				a.chRaft(c, p, st)
- 			case "email":
-@@ -191,6 +204,7 @@ func (a *App) settingsChannels(c *ui.Context, p *theme.Palette) {
- var chTabs = []struct{ id, label string }{
- 	{"telegram", "Telegram"}, {"discord", "Discord"}, {"feishu", "飞书"},
+@@ -199,2 +212,3 @@ var chTabs = []chTab{
  	{"lark", "Lark"}, {"dingtalk", "钉钉"}, {"weixin", "WeChat"}, {"raft", "Raft"}, {"email", "Email"},
 +	{"onebot", "QQ"},
  }
- 
- type chTabBgKey struct{}
-@@ -425,6 +439,8 @@ func (a *App) chIDList(c *ui.Context, p *theme.Palette, st *chState, section, ke
- 			a.chFeishuBlocked(c, p, st, section, key, ids)
- 		case "dingtalk":
+@@ -433,2 +447,4 @@ func (a *App) chIDList(c *ui.Context, p *theme.Palette, st *chState, section, ke
  			a.chDingtalkBlocked(c, p, st, key, ids)
 +		case "onebot":
 +			a.chOnebotBlocked(c, p, st, key, ids)
  		}
- 		if r := chIDChips(c, p, ids); r != "" {
- 			var next []string
 diff --git a/desktop-native/internal/app/settings_channels_onebot.go b/desktop-native/internal/app/settings_channels_onebot.go
 new file mode 100644
 index 0000000000000000000000000000000000000000..5560baf54b424a919cc62013800a53acac0faab5
