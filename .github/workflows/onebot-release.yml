@@ -1,36 +1,71 @@
 name: OneBot fork · candidate build
 
-# Manual-only candidate build for the OneBot fork.
+# Candidate build for the OneBot fork: scheduled auto-tracking + manual dispatch.
+#
+# Triggers
+#   * schedule: every day at 06:00 and 18:00 Asia/Shanghai (UTC 22:00 / 10:00).
+#     A scheduled run takes NO inputs: it always resolves the numerically latest
+#     stable vX.Y.Z tag of the official repository, locks that tag's peeled sha
+#     for the whole run, and is CANDIDATE ONLY (releaseChannel is forced to
+#     candidate; sign and release-draft refuse to run for it).
+#   * workflow_dispatch: a human picks upstreamRef ("latest" or a pinned tag
+#     such as v0.4.3123) and releaseChannel (candidate, or draft to leave a
+#     DRAFT Release a human still has to publish).
 #
 # What this workflow is allowed to do
 #   * pick one official upstream commit (upstreamRef -> a tag -> one peeled sha),
+#     and on a scheduled run re-resolve "latest" from yetone/alma on every run,
+#   * skip a SCHEDULED run only when an earlier successful run of this workflow
+#     in this repository, at the same fork sha (github.sha) and the same
+#     upstream immutable sha, already has an unexpired candidate artifact.
+#     Manual runs are never skipped; a failed run, an expired or missing
+#     candidate, a different fork/upstream sha or a lookup error means the
+#     build runs again (dedup never turns a retry into a skip),
 #   * prove the OneBot patch series on top of it is the series that was reviewed,
-#   * prove the OneBot compatibility gate still passes,
+#   * prove the OneBot compatibility gate still passes: static anchors, the 22
+#     named tests, and the FULL internal/onebot Go suite (incl. mandatory
+#     TestPrivateRoundTrip), plus the official anti-self-access web guard tests
+#     (TestWebGuardCases, TestWebGuardLooksAtTheConnection) as must-pass items,
+#   * prove the cloud-updater and desktop update-button regressions on Windows
+#     (desktop button + refused fork feed + the nupdate TestFork* series),
 #   * build on Windows and leave a CANDIDATE artifact,
-#   * and, with releaseChannel=draft, leave a DRAFT Release a human still has to publish.
+#   * and, on a MANUAL run with releaseChannel=draft, leave a DRAFT Release a
+#     human still has to publish.
 #
 # What it must never do — enforced by the guards below
-#   * start on its own (no push / pull_request / schedule trigger anywhere),
+#   * start on a push or pull_request (no such trigger anywhere),
 #   * publish a Release (publishDraft=true is refused, the draft job never passes
-#     --latest and never edits the release out of draft),
+#     --latest and never edits the release out of draft, and only a manual draft
+#     run that passed the protected signing job can create a DRAFT),
+#   * let a scheduled run sign, draft or publish (schedule is candidate only),
 #   * install anything, on any machine (a green run ends at an artifact; installing
 #     is a separate human action through the Alma OneBot updater),
 #   * build a tree that differs from the reviewed one.
 #
 # A green run means "this official version + this patch series still builds and the
 # OneBot behaviours still pass". It does not mean anything has been installed.
+# A red run blocks: every downstream job is skipped, no candidate artifact is
+# uploaded and no release is created; the always-running summary job says which
+# stage failed and that nothing was published.
 
 on:
+  schedule:
+    # GitHub cron is UTC. Asia/Shanghai is UTC+8 all year (no DST):
+    #   22:00 UTC = 06:00 Beijing, 10:00 UTC = 18:00 Beijing.
+    # GitHub may start a scheduled run a few minutes late under load; the sha
+    # is resolved and locked inside the run (upstream job), never assumed.
+    - cron: '0 22 * * *' # 06:00 Asia/Shanghai
+    - cron: '0 10 * * *' # 18:00 Asia/Shanghai
   workflow_dispatch:
     inputs:
       upstreamRef:
         description: >-
           Official upstream baseline to build on: "latest" (the numerically latest
           stable vX.Y.Z tag of the official repo, resolved read-only) or an explicit
-          tag such as v0.4.3067. The build is refused unless the OneBot patch series
+          tag such as v0.4.3123. The build is refused unless the OneBot patch series
           verifies against exactly this baseline.
         required: true
-        default: v0.4.3067
+        default: v0.4.3123
         type: string
       releaseChannel:
         description: >-
@@ -51,12 +86,17 @@ on:
         default: false
         type: boolean
 
-# Nothing but a human pressing "Run workflow".
+# Read-only by default. The only job that raises this is the manual draft job,
+# which a scheduled run can never reach.
 permissions:
   contents: read
 
+# One run at a time per repository + trigger + baseline + channel. A scheduled
+# run has no inputs, so its group is onebot-candidate-<repo>-schedule-latest-candidate
+# (the two daily runs serialise; cancel-in-progress is off so a running build is
+# never killed by the next trigger).
 concurrency:
-  group: onebot-candidate-${{ github.repository }}-${{ inputs.upstreamRef }}-${{ inputs.releaseChannel }}
+  group: onebot-candidate-${{ github.repository }}-${{ github.event_name }}-${{ inputs.upstreamRef || 'latest' }}-${{ inputs.releaseChannel || 'candidate' }}
   cancel-in-progress: false
 
 jobs:
@@ -64,20 +104,22 @@ jobs:
   # 0. Inputs + the publish boundary
   # ------------------------------------------------------------------------
   preflight:
-    name: Preflight · manual run, publish boundary
+    name: Preflight · trigger + inputs + publish boundary
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      trigger: ${{ steps.guard.outputs.trigger }}
       upstream_ref: ${{ steps.guard.outputs.upstream_ref }}
       release_channel: ${{ steps.guard.outputs.release_channel }}
       feed_base: ${{ steps.guard.outputs.feed_base }}
       public_key: ${{ steps.guard.outputs.public_key }}
     steps:
-      - name: Guard the inputs and refuse to publish
+      - name: Guard the trigger, inputs and publish boundary
         id: guard
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
           UPSTREAM_REF: ${{ inputs.upstreamRef }}
           RELEASE_CHANNEL: ${{ inputs.releaseChannel }}
           PUBLISH_DRAFT: ${{ inputs.publishDraft }}
@@ -88,10 +130,34 @@ jobs:
           set -euo pipefail
           die() { echo "::error title=release guard::$1"; exit 1; }
 
-          # 1) A human has to press the button. This workflow declares no other
-          #    trigger, and this guard keeps that true if one ever gets added.
-          [ "$EVENT_NAME" = "workflow_dispatch" ] \
-            || die "only workflow_dispatch may run this workflow; got '$EVENT_NAME'"
+          # 1) Only two triggers may run this workflow:
+          #    - workflow_dispatch: a human pressing "Run workflow" (pinned tag
+          #      or "latest"; candidate or draft);
+          #    - schedule: the daily 06:00 / 18:00 Asia/Shanghai auto-tracking
+          #      run. A scheduled run takes NO inputs, always builds the latest
+          #      stable tag, and is CANDIDATE ONLY.
+          #    Any other event, or an unexpected cron, is refused here.
+          trigger="manual"
+          case "$EVENT_NAME" in
+            workflow_dispatch) ;;
+            schedule)
+              trigger="schedule"
+              case "${SCHEDULE:-}" in
+                '0 22 * * *'|'0 10 * * *') ;;
+                *) die "unexpected schedule '${SCHEDULE:-}': only the 06:00/18:00 Asia/Shanghai crons may run this workflow" ;;
+              esac
+              [ -z "${UPSTREAM_REF:-}" ] \
+                || die "scheduled runs take no upstreamRef input; got '$UPSTREAM_REF'"
+              [ -z "${RELEASE_CHANNEL:-}" ] \
+                || die "scheduled runs take no releaseChannel input; got '$RELEASE_CHANNEL'"
+              [ "${PUBLISH_DRAFT:-false}" != "true" ] \
+                || die "publishDraft=true is refused"
+              UPSTREAM_REF="latest"
+              RELEASE_CHANNEL="candidate"
+              echo "trigger: schedule -> upstreamRef=latest, releaseChannel=candidate (candidate only)"
+              ;;
+            *) die "only workflow_dispatch (manual) and the 06:00/18:00 Asia/Shanghai schedule may run this workflow; got '$EVENT_NAME'" ;;
+          esac
 
           # 2) Never build a fork release inside the official upstream repository.
           [ "$THIS_REPO" != "yetone/alma" ] \
@@ -111,18 +177,22 @@ jobs:
             *$'\n'*|*$'\r'*) die "upstreamRef must be a single line; got a multi-line value" ;;
           esac
           if [ "$UPSTREAM_REF" = "latest" ]; then
-            echo "baseline: latest stable official tag (resolved read-only in the next job)"
-          elif [[ "$UPSTREAM_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "baseline: latest stable official tag (resolved and sha-locked in the next job)"
+          elif [[ "$UPSTREAM_REF" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
             echo "baseline: pinned official tag $UPSTREAM_REF"
           else
-            die "upstreamRef must be 'latest' or a stable tag like v0.4.3067; got '$UPSTREAM_REF'"
+            die "upstreamRef must be 'latest' or a stable tag like v0.4.3123; got '$UPSTREAM_REF'"
           fi
 
           # 5) Both channels are non-publishing; they differ only in where the
           #    build lands (workflow artifact vs workflow artifact + draft release).
+          #    A scheduled run is candidate only: draft needs a human.
           case "$RELEASE_CHANNEL" in
             candidate) ;;
-            draft) ;;
+            draft)
+              [ "$trigger" = "manual" ] \
+                || die "releaseChannel=draft is refused on a scheduled run: scheduled runs are candidate only"
+              ;;
             *) die "releaseChannel must be 'candidate' or 'draft'; got '$RELEASE_CHANNEL'" ;;
           esac
 
@@ -148,6 +218,7 @@ jobs:
           esac
 
           {
+            echo "trigger=$trigger"
             echo "upstream_ref=$UPSTREAM_REF"
             echo "release_channel=$RELEASE_CHANNEL"
             echo "feed_base=$feed_base"
@@ -156,6 +227,12 @@ jobs:
 
   # ------------------------------------------------------------------------
   # 1. Pick one official commit. Read-only probe; nothing is cloned or written.
+  #
+  #    On a scheduled run this resolves the numerically latest stable vX.Y.Z tag
+  #    of yetone/alma on EVERY trigger and locks its peeled commit sha; every
+  #    later job verifies and builds exactly that sha (verify-series fetches the
+  #    tag and refuses if it moved between this probe and the fetch). A pinned
+  #    manual run takes the explicit tag instead and is sha-locked the same way.
   # ------------------------------------------------------------------------
   upstream:
     name: Resolve official baseline · pin one commit
@@ -185,18 +262,22 @@ jobs:
 
           raw="$(git ls-remote --tags "$UPSTREAM_URL")" || die "git ls-remote $UPSTREAM_URL failed"
 
+          # Stable = vMAJOR.MINOR.PATCH with no leading zeros. Pre-releases
+          # (vX.Y.Z-rc1) and four-part tags are not candidates; `sort -V` orders
+          # the numeric fields, so v0.4.999 < v0.4.3123 < v0.4.10000.
+          stable_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
           if [ "$UPSTREAM_REF" = "latest" ]; then
             tag="$(printf '%s\n' "$raw" \
               | awk '{print $2}' \
               | sed -n 's|^refs/tags/||p' \
-              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+              | grep -E "$stable_re" \
               | sort -V \
               | tail -n 1)"
           else
             tag="$UPSTREAM_REF"
           fi
           [ -n "$tag" ] || die "$UPSTREAM_URL exposes no stable vX.Y.Z tag matching '$UPSTREAM_REF'"
-          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "resolved tag '$tag' is not a stable vX.Y.Z tag"
+          [[ "$tag" =~ $stable_re ]] || die "resolved tag '$tag' is not a stable vX.Y.Z tag"
 
           obj="$(printf '%s\n' "$raw" | awk -v r="refs/tags/$tag" '$2 == r { print $1 }')"
           peeled="$(printf '%s\n' "$raw" | awk -v r="refs/tags/$tag^{}" '$2 == r { print $1 }')"
@@ -226,11 +307,157 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
   # ------------------------------------------------------------------------
+  # 1b. Scheduled dedup. A SCHEDULED run is skipped ONLY when all of these
+  #     match an earlier successful run:
+  #       same repo · same workflow (this file) · same fork sha (github.sha) ·
+  #       same upstream immutable sha (the peeled commit from the upstream job),
+  #     and that run already produced a candidate artifact that is still valid
+  #     (not expired, BUILD-MANIFEST.json upstream.commit == this upstream sha).
+  #     Manual runs are never deduplicated. A failed run, an expired or
+  #     missing artifact, a different fork/upstream sha, or a lookup error all
+  #     mean "do not skip" so the build retries.
+  #
+  #     This job is the only place with actions: read (read-only) — to list
+  #     runs/artifacts and download the candidate manifest. No write scope is
+  #     added anywhere; signing and release-draft are untouched.
+  # ------------------------------------------------------------------------
+  dedup:
+    name: Dedup · skip a scheduled run with a valid existing candidate
+    needs: [preflight, upstream]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      skip: ${{ steps.lookup.outputs.skip }}
+      prior_run: ${{ steps.lookup.outputs.prior_run }}
+      reason: ${{ steps.lookup.outputs.reason }}
+    steps:
+      - name: Look for a reusable candidate (same repo, workflow, fork sha, upstream sha)
+        id: lookup
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          THIS_REPO: ${{ github.repository }}
+          THIS_RUN_ID: ${{ github.run_id }}
+          FORK_SHA: ${{ github.sha }}
+          UPSTREAM_SHA: ${{ needs.upstream.outputs.commit }}
+          WORKFLOW_FILE: onebot-release.yml
+        run: |
+          set -euo pipefail
+
+          skip=false
+          prior=""
+          reason="manual run: scheduled dedup does not apply"
+          emit() {
+            {
+              echo "skip=$skip"
+              echo "prior_run=$prior"
+              echo "reason=$reason"
+            } >> "$GITHUB_OUTPUT"
+          }
+
+          # Manual runs are never deduplicated.
+          if [ "$EVENT_NAME" != "schedule" ]; then
+            echo "dedup: $reason"
+            emit
+            exit 0
+          fi
+
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+
+          # 1) Successful runs of THIS workflow in THIS repo at THIS fork sha
+          #    (the API filters by workflow file and head_sha; the loop below
+          #    re-checks every key).
+          if ! gh api --paginate \
+              "repos/$THIS_REPO/actions/workflows/$WORKFLOW_FILE/runs?head_sha=$FORK_SHA&status=success&per_page=100" \
+              --jq '.workflow_runs[] | [.id, .head_sha, .conclusion] | @tsv' \
+              > "$tmp/runs.tsv" 2> "$tmp/gh.err"; then
+            echo "::warning title=dedup::could not list workflow runs; rebuilding instead of skipping: $(tail -c 300 "$tmp/gh.err" | tr '\n' ' ')"
+            reason="lookup error while listing runs: not skipping"
+            emit
+            exit 0
+          fi
+
+          # Only the newest successful runs can hold a still-valid candidate.
+          head -n 20 "$tmp/runs.tsv" > "$tmp/runs.top.tsv" || true
+          while IFS=$'\t' read -r run_id head_sha conclusion; do
+            [ -n "${run_id:-}" ] || continue
+            [ "$run_id" != "$THIS_RUN_ID" ] || continue
+            [ "$head_sha" = "$FORK_SHA" ] || continue
+            [ "$conclusion" = "success" ] || continue
+
+            # 2) candidate artifacts of that run that are not expired.
+            if ! gh api --paginate \
+                "repos/$THIS_REPO/actions/runs/$run_id/artifacts?per_page=100" \
+                --jq '.artifacts[] | select(.name | startswith("onebot-candidate-")) | [.id, .name, .expired, .expires_at] | @tsv' \
+                > "$tmp/arts.tsv" 2>/dev/null; then
+              continue
+            fi
+            while IFS=$'\t' read -r art_id art_name expired expires_at; do
+              [ -n "${art_id:-}" ] || continue
+              # The jq filter above already selects onebot-candidate-*; re-check
+              # here too so only a candidate artifact can ever satisfy dedup.
+              case "$art_name" in
+                onebot-candidate-*) ;;
+                *) continue ;;
+              esac
+              [ "$expired" = "false" ] || continue
+
+              # 未过期: the artifact's expires_at must still be in the future.
+              python3 - "$expires_at" <<'PY' || continue
+          import datetime, sys
+          s = (sys.argv[1] or "").strip().replace("Z", "+00:00")
+          try:
+              d = datetime.datetime.fromisoformat(s)
+          except Exception:
+              sys.exit(1)
+          if d.tzinfo is None:
+              d = d.replace(tzinfo=datetime.timezone.utc)
+          sys.exit(0 if d > datetime.datetime.now(datetime.timezone.utc) else 1)
+          PY
+
+              # 3) the candidate's BUILD-MANIFEST.json records the upstream
+              #    immutable sha it was built on.
+              if ! gh api "repos/$THIS_REPO/actions/artifacts/$art_id/zip" > "$tmp/candidate.zip" 2>/dev/null; then
+                continue
+              fi
+              upstream="$(python3 - "$tmp/candidate.zip" <<'PY'
+          import json, sys, zipfile
+          try:
+              with zipfile.ZipFile(sys.argv[1]) as z:
+                  with z.open("BUILD-MANIFEST.json") as f:
+                      m = json.load(f)
+          except Exception:
+              sys.exit(0)
+          if m.get("schema") != "alma-onebot-candidate/1":
+              sys.exit(0)
+          print((m.get("upstream") or {}).get("commit") or "")
+          PY
+          )"
+              if [ "$upstream" = "$UPSTREAM_SHA" ]; then
+                skip=true
+                prior="$run_id"
+                reason="existing successful, unexpired candidate: run $run_id, artifact $art_name, expires $expires_at, fork $FORK_SHA, upstream $UPSTREAM_SHA"
+                break 2
+              fi
+            done < "$tmp/arts.tsv"
+          done < "$tmp/runs.top.tsv"
+
+          echo "dedup: skip=$skip reason=$reason"
+          emit
+
+  # ------------------------------------------------------------------------
   # 2. 补丁源校验 + OneBot compat gate. Both must pass or nothing is built.
+  #    Skipped only when the scheduled dedup found a valid existing candidate.
   # ------------------------------------------------------------------------
   verify:
     name: Patch source check + OneBot compat gate
-    needs: [preflight, upstream]
+    needs: [preflight, upstream, dedup]
+    if: needs.dedup.outputs.skip != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -247,6 +474,12 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      # Dedicated self-test of the scheduled-dedup step and the workflow wiring
+      # (no external dependencies: node:test + bash + python3). A failure here
+      # blocks the run before any patch or build work starts.
+      - name: Workflow self-test · scheduled dedup branches + YAML wiring
+        run: node --test .github/onebot/workflow-dedup.test.mjs
 
       # The default branch carries the release machinery only — the patch
       # series, its manifest, the anchors and these workflows. The code tree is
@@ -282,14 +515,21 @@ jobs:
           --anchors .github/onebot/compat-anchors.json
           --github-output "$GITHUB_OUTPUT"
 
-      - name: OneBot compat gate · 22 named Go regression tests
+      # Run the WHOLE internal/onebot package (all top-level tests), not only
+      # the 22 named gate tests: the named assertions below stay exactly as
+      # they were, and every other OneBot regression — reconnect re-delivery,
+      # duplicate replies, master private chat, ... — runs in the same pass.
+      # The step has no -run filter on purpose; GATE_REGEX is only echoed so
+      # the log says which subset the named gate asserts.
+      - name: OneBot compat gate · full internal/onebot Go suite (all tests)
         working-directory: onebot-tree/server-go
         env:
           # Passed through the environment, never interpolated into the script.
           GATE_REGEX: ${{ steps.anchors.outputs.go_test_regex }}
         run: |
           set -o pipefail
-          go test ./internal/onebot/ -count=1 -v -run "$GATE_REGEX" 2>&1 \
+          echo "named gate regex (asserted separately by assert-gotest): $GATE_REGEX"
+          go test ./internal/onebot/ -count=1 -v 2>&1 \
             | tee "$GITHUB_WORKSPACE/gate-onebot.log"
 
       - name: OneBot compat gate · assert every named test reported PASS
@@ -297,6 +537,84 @@ jobs:
           node .github/onebot/release.mjs assert-gotest
           --log gate-onebot.log
           --anchors .github/onebot/compat-anchors.json
+
+      - name: OneBot regression gate · assert the full suite ran and the focus areas passed
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$GITHUB_WORKSPACE/gate-onebot.log"
+          die() { echo "::error title=OneBot regression gate::$1"; exit 1; }
+
+          grep -qi 'no tests to run' "$log" && die "go test reported 'no tests to run'"
+
+          # Every top-level test in internal/onebot must have run and PASSED,
+          # not just the 22 named ones. `-list` asks the package itself how many
+          # tests it has, so the check follows the patch series instead of
+          # fixing a count; the floor of 60 is today's suite size.
+          listed="$(cd onebot-tree/server-go && go test ./internal/onebot/ -list '^Test' | grep -c '^Test')"
+          passed="$(grep -cE '^--- PASS: ' "$log" || true)"
+          echo "internal/onebot top-level tests: listed=$listed passed=$passed"
+          [ "$listed" -ge 60 ] || die "internal/onebot lists $listed top-level tests; expected the full suite (>= 60)"
+          [ "$passed" -eq "$listed" ] || die "only $passed of $listed internal/onebot tests reported PASS"
+
+          # The three areas the full run exists to cover, by name:
+          #   disconnect re-delivery · duplicate reply · master private chat
+          for t in \
+            TestReconnectDeliversMissedCompletion \
+            TestRestartKeepsPendingTurn \
+            TestReconnect \
+            TestDeliveryConcurrentDuplicateSendsOnce \
+            TestDeliveryPartialIsNotResent \
+            TestDeliveryUnknownIsNotResent \
+            TestDesktopTurnDedupe \
+            TestReconcileIgnoresOlderAnswer \
+            TestDesktopTurnRepliesToMasterPrivateChat \
+            TestDesktopTurnSkipsNonMasterPrivateChat \
+            TestPrivateOnlyMaster \
+            TestNoMasterNoPrivate \
+            TestPrivateRoundTrip
+          do
+            grep -qE "^--- PASS: ${t} \(" "$log" \
+              || die "focus test $t did not report PASS"
+          done
+          echo "full internal/onebot suite: $passed/$listed PASS; reconnect re-delivery, duplicate reply and master private chat tests PASS (incl. mandatory TestPrivateRoundTrip)"
+
+      # Official anti-self-access (防自访) gate: server-go/internal/providers'
+      # webguard_test.go guards the web-fetch guard: the 30+ table cases in
+      # testdata/web_guard.json and the connection-time re-check. They use
+      # 127.0.0.1 httptest servers and injected lookups only (loopback only,
+      # no external network) and are MANDATORY must-pass items: a
+      # failing, skipped, renamed or missing test blocks the run before
+      # anything is built, signed or released.
+      - name: Web guard gate · official anti-self-access tests (internal/providers)
+        working-directory: onebot-tree/server-go
+        run: |
+          set -o pipefail
+          go test ./internal/providers/ -count=1 -v \
+            -run '^(TestWebGuardCases|TestWebGuardLooksAtTheConnection)$' 2>&1 \
+            | tee "$GITHUB_WORKSPACE/gate-webguard.log"
+
+      - name: Web guard gate · assert both named tests ran and reported PASS
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$GITHUB_WORKSPACE/gate-webguard.log"
+          die() { echo "::error title=web guard gate::$1"; exit 1; }
+
+          grep -qi 'no tests to run' "$log" && die "go test reported 'no tests to run' (zero tests ran)"
+
+          # The package must still list both required tests, and both must have
+          # run and PASSED in this log — a skip or a rename is a failure.
+          listed="$(cd onebot-tree/server-go && go test ./internal/providers/ -list '^(TestWebGuardCases|TestWebGuardLooksAtTheConnection)$' | grep -c '^TestWebGuard')"
+          [ "$listed" -eq 2 ] || die "internal/providers lists $listed of the 2 required web guard tests"
+          passed="$(grep -cE '^--- PASS: (TestWebGuardCases|TestWebGuardLooksAtTheConnection) \(' "$log" || true)"
+          bad="$(grep -cE '^--- (FAIL|SKIP): ' "$log" || true)"
+          echo "web guard tests: listed=$listed passed=$passed fail/skip=$bad"
+          [ "$bad" -eq 0 ] || die "$bad web guard test(s) reported FAIL/SKIP"
+          [ "$passed" -eq 2 ] || die "only $passed of 2 required web guard tests reported PASS"
+          grep -qE '^--- PASS: TestWebGuardCases \(' "$log" || die "TestWebGuardCases did not report PASS"
+          grep -qE '^--- PASS: TestWebGuardLooksAtTheConnection \(' "$log" || die "TestWebGuardLooksAtTheConnection did not report PASS"
+          echo "web guard gate: TestWebGuardCases + TestWebGuardLooksAtTheConnection PASS"
 
       - name: OneBot anchor check (scripts/onebot/verify-anchors.sh)
         run: bash onebot-tree/scripts/onebot/verify-anchors.sh --root onebot-tree
@@ -313,7 +631,8 @@ jobs:
             echo "| replayed onto the selected baseline | \`${{ steps.patchsource.outputs.replayed }}\` |"
             echo "| verified commit | \`${{ steps.patchsource.outputs.commit }}\` |"
             echo "| verified tree | \`${{ steps.patchsource.outputs.tree }}\` |"
-            echo "| OneBot compat gate | static anchors OK, 22/22 named Go tests PASS |"
+            echo "| OneBot compat gate | static anchors OK, 22/22 named Go tests PASS, full internal/onebot Go suite PASS (reconnect re-delivery, duplicate reply, master private chat incl. TestPrivateRoundTrip) |"
+            echo "| web guard gate (official anti-self-access) | TestWebGuardCases + TestWebGuardLooksAtTheConnection PASS (internal/providers) |"
           } >> "$GITHUB_STEP_SUMMARY"
 
   # ------------------------------------------------------------------------
@@ -391,6 +710,60 @@ jobs:
           node .github/onebot/release.mjs verify-anchors
           --repo onebot-tree
           --anchors .github/onebot/compat-anchors.json
+
+      # Cloud-updater + desktop update-button regressions, on the platform the
+      # release targets and on the tree that was just verified. They run before
+      # anything is built or packaged: a failure here stops the build, so no
+      # candidate artifact and no release is produced.
+      #
+      #   * internal/app (Windows):
+      #       TestOneBotOriginalButton                 — the native "Check for
+      #         updates" button still talks to the fork feed only and never arms
+      #         an automatic restart;
+      #       TestPkgCheckReportsRefusedFeedConfig     — a build whose
+      #         app-update.yml the updater refuses reports the refusal instead
+      #         of offering an update;
+      #       TestPkgRelaunchRefusesRefusedFeedConfig  — and never relaunches
+      #         as if an update had been installed.
+      #   * internal/nupdate (Windows): the whole TestFork* series — fork feed
+      #     parsing, own-repo asset, signature verification, refusal of the
+      #     official feed / unsigned feeds / foreign assets, redirects, notes.
+      #
+      # TestOneBotBundle is deliberately NOT part of this gate: it needs an
+      # unpacked Windows release bundle (ONEBOT_TEST_BUNDLE) and is not a
+      # source-tree test; the named tests above are the must-pass items here.
+      - name: Regression gate · desktop update button + refused fork feed (Windows)
+        working-directory: onebot-tree/desktop-native
+        run: |
+          set -euo pipefail
+          log="$GITHUB_WORKSPACE/regression-app.log"
+          die() { echo "::error title=desktop regression gate::$1"; exit 1; }
+          go test ./internal/app/ -count=1 -v \
+            -run '^(TestOneBotOriginalButton|TestPkgCheckReportsRefusedFeedConfig|TestPkgRelaunchRefusesRefusedFeedConfig)$' \
+            2>&1 | tee "$log"
+          grep -qi 'no tests to run' "$log" && die "go test reported 'no tests to run'"
+          for t in TestOneBotOriginalButton TestPkgCheckReportsRefusedFeedConfig TestPkgRelaunchRefusesRefusedFeedConfig; do
+            grep -qE "^--- PASS: ${t} \(" "$log" \
+              || die "$t did not report PASS (skipped, renamed or missing)"
+          done
+          echo "desktop button + refused feed config regressions: 3/3 PASS"
+
+      - name: Regression gate · nupdate TestFork* series (Windows)
+        working-directory: onebot-tree/desktop-native
+        run: |
+          set -euo pipefail
+          log="$GITHUB_WORKSPACE/regression-nupdate.log"
+          die() { echo "::error title=nupdate regression gate::$1"; exit 1; }
+          go test ./internal/nupdate/ -count=1 -v -run '^TestFork' 2>&1 | tee "$log"
+          grep -qi 'no tests to run' "$log" && die "go test reported 'no tests to run'"
+          # Every TestFork* test the package lists must have run and PASSED.
+          # (TestOneBotBundle is not matched by ^TestFork and is not evidence.)
+          expected="$(go test ./internal/nupdate/ -list '^TestFork' | grep -c '^TestFork')"
+          passed="$(grep -cE '^--- PASS: TestFork' "$log" || true)"
+          echo "nupdate TestFork*: listed=$expected passed=$passed"
+          [ "$expected" -ge 11 ] || die "expected the TestFork* series (>= 11 tests), listed $expected"
+          [ "$passed" -eq "$expected" ] || die "only $passed of $expected TestFork* tests reported PASS"
+          echo "nupdate TestFork* series: $passed/$expected PASS"
 
       - name: Name the candidate
         id: meta
@@ -535,6 +908,7 @@ jobs:
             echo "| unsigned asset bundle | \`${{ steps.meta.outputs.release_assets_unsigned }}\` (workflow artifact, 3 days; the signed copy is made in the protected sign job) |"
             echo "| updater asset | \`${{ steps.package.outputs.asset_name }}\` (${{ steps.package.outputs.asset_size }} bytes) |"
             echo "| feed | \`${{ steps.package.outputs.feed_name }}\` (sha256 \`${{ steps.package.outputs.feed_sha256 }}\`) |"
+            echo "| cloud updater + desktop button regressions (Windows) | desktop button + refused fork feed 3/3 PASS; nupdate TestFork* series PASS |"
             echo "| installed on any machine | **no** |"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -542,6 +916,10 @@ jobs:
   # 4. Signing. A job of its own, behind a protected environment, running only
   #    the signing script from the DEFAULT BRANCH: it checks out none of the
   #    built tree and runs no upstream code.
+  #
+  #    MANUAL DRAFT RUNS ONLY: the condition below requires workflow_dispatch
+  #    and releaseChannel=draft. A scheduled run is candidate only and can
+  #    never reach this job (and so can never sign, draft or publish).
   #
   #    The Ed25519 private key is a secret of the protected environment
   #    `onebot-release-signing` (required reviewers). It reaches the script
@@ -554,7 +932,7 @@ jobs:
   #    installed app would accept.
   # ------------------------------------------------------------------------
   sign:
-    if: needs.preflight.outputs.release_channel == 'draft' && github.ref_name == github.event.repository.default_branch
+    if: github.event_name == 'workflow_dispatch' && needs.preflight.outputs.release_channel == 'draft' && github.ref_name == github.event.repository.default_branch
     name: Sign the update asset · Ed25519 (protected)
     needs: [preflight, build]
     runs-on: ubuntu-latest
@@ -643,12 +1021,14 @@ jobs:
 
   # ------------------------------------------------------------------------
   # 5. Draft Release. Separate job, so only this one holds contents: write.
-  #    It can create or refresh a DRAFT and nothing else.
+  #    It can create or refresh a DRAFT and nothing else. Manual draft runs
+  #    only (workflow_dispatch + draft + signed); a scheduled run never
+  #    reaches it, and an unsigned build is never drafted or published.
   # ------------------------------------------------------------------------
   release-draft:
     name: Draft Release (asset boundary)
     needs: [preflight, upstream, verify, build, sign]
-    if: needs.preflight.outputs.release_channel == 'draft' && needs.sign.outputs.signed == 'true'
+    if: github.event_name == 'workflow_dispatch' && needs.preflight.outputs.release_channel == 'draft' && needs.sign.outputs.signed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -740,7 +1120,9 @@ jobs:
 
           Gates that passed before the build started:
           - 补丁源校验: the patch series re-derived from git matches the pinned manifest
-          - OneBot compatibility gate: static anchors + 22/22 named Go regression tests
+          - OneBot compatibility gate: static anchors + 22/22 named Go regression tests + the full internal/onebot Go suite
+          - web guard gate (official anti-self-access): TestWebGuardCases + TestWebGuardLooksAtTheConnection PASS
+          - cloud-updater / desktop button regressions (Windows): desktop update button + refused fork feed (3/3) + nupdate TestFork* series
           - candidate \`SHA256SUMS.txt\` = \`$CANDIDATE_SHASUMS\`
 
           ### The two updater files
@@ -765,7 +1147,7 @@ jobs:
 
           Two things to know before pointing an installed app at it:
           - the version is a pre-release string (\`$VERSION\`), and a pre-release sorts
-            **below** the same version without one, so an app running \`0.4.3067\` is not
+            **below** the same version without one, so an app running \`0.4.3123\` is not
             offered \`$VERSION\`; an app already on a OneBot build is;
           - there is no \`.blockmap\` beside the zip, so the updater downloads the whole
             file instead of a differential.
@@ -805,18 +1187,28 @@ jobs:
           echo "::notice title=draft only::release $TAG left as a DRAFT; a human must publish it"
 
   # ------------------------------------------------------------------------
-  # 5. The sentence the whole workflow exists to say out loud.
+  # 6. The sentence the whole workflow exists to say out loud.
+  #    Always runs: on a red run it names the failed stage and says that
+  #    nothing was uploaded, signed, drafted or published; on a green run it
+  #    says what was built and that nothing was published or installed.
   # ------------------------------------------------------------------------
   summary:
     name: Summary · built is not installed
-    needs: [preflight, upstream, verify, build, sign, release-draft]
+    needs: [preflight, upstream, dedup, verify, build, sign, release-draft]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Write the run summary
+        shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          TRIGGER: ${{ needs.preflight.outputs.trigger }}
           RESULT_PREFLIGHT: ${{ needs.preflight.result }}
           RESULT_UPSTREAM: ${{ needs.upstream.result }}
+          RESULT_DEDUP: ${{ needs.dedup.result }}
+          DEDUP_SKIP: ${{ needs.dedup.outputs.skip }}
+          DEDUP_PRIOR_RUN: ${{ needs.dedup.outputs.prior_run }}
+          DEDUP_REASON: ${{ needs.dedup.outputs.reason }}
           RESULT_VERIFY: ${{ needs.verify.result }}
           RESULT_BUILD: ${{ needs.build.result }}
           RESULT_SIGN: ${{ needs.sign.result }}
@@ -828,22 +1220,79 @@ jobs:
           ARTIFACT: ${{ needs.build.outputs.artifact_name }}
           SIGNED: ${{ needs.sign.outputs.signed }}
         run: |
+          set -euo pipefail
+          trigger="${TRIGGER:-$EVENT_NAME}"
           {
             echo "## OneBot fork candidate build"
             echo ""
+            echo "| item | value |"
+            echo "|---|---|"
+            echo "| trigger | \`$trigger\` |"
+            echo "| official baseline (sha locked) | \`${UPSTREAM_TAG:-n/a}\` = \`${UPSTREAM_COMMIT:-n/a}\` |"
+            echo "| patch version | \`${PATCH_VERSION:-n/a}\` |"
+            echo "| channel | \`${CHANNEL:-n/a}\` |"
+            echo "| artifact | \`${ARTIFACT:-none}\` |"
+            echo ""
             echo "| stage | result |"
             echo "|---|---|"
-            echo "| preflight | $RESULT_PREFLIGHT |"
-            echo "| upstream probe | $RESULT_UPSTREAM |"
-            echo "| patch source + OneBot compat gate | $RESULT_VERIFY |"
-            echo "| Windows build | $RESULT_BUILD |"
-            echo "| signing (protected) | $RESULT_SIGN (signed=$SIGNED) |"
-            echo "| draft release | $RESULT_DRAFT |"
+            echo "| preflight (trigger + inputs + publish boundary) | $RESULT_PREFLIGHT |"
+            echo "| upstream probe (latest stable tag -> one sha) | $RESULT_UPSTREAM |"
+            echo "| dedup (scheduled only: same repo+workflow+fork sha+upstream sha, valid candidate) | $RESULT_DEDUP (skip=${DEDUP_SKIP:-false}) |"
+            echo "| patch source + OneBot compat gate (22 named + full suite + web guard) | $RESULT_VERIFY |"
+            echo "| Windows build + updater/button regressions | $RESULT_BUILD |"
+            echo "| signing (protected, manual draft only) | $RESULT_SIGN (signed=${SIGNED:-false}) |"
+            echo "| draft release (manual draft only) | $RESULT_DRAFT |"
             echo ""
-            echo "- official baseline: \`${UPSTREAM_TAG:-n/a}\` = \`${UPSTREAM_COMMIT:-n/a}\`"
-            echo "- patch version: \`${PATCH_VERSION:-n/a}\`"
-            echo "- channel: \`${CHANNEL:-n/a}\`"
-            echo "- artifact: \`${ARTIFACT:-none}\`"
+
+            # A stage counts as blocking unless it succeeded or was skipped.
+            # sign + release-draft are only expected to run on a manual draft
+            # run; on a manual draft run they are required to succeed.
+            blocked=""
+            add_fail() {
+              case "$2" in
+                success|skipped) ;;
+                *) blocked="$blocked $1($2)" ;;
+              esac
+            }
+            add_fail preflight "$RESULT_PREFLIGHT"
+            add_fail upstream "$RESULT_UPSTREAM"
+            add_fail dedup "$RESULT_DEDUP"
+            add_fail verify "$RESULT_VERIFY"
+            add_fail build "$RESULT_BUILD"
+            if [ "${CHANNEL:-}" = "draft" ]; then
+              [ "$RESULT_SIGN" = "success" ] || blocked="$blocked sign($RESULT_SIGN)"
+              [ "$RESULT_DRAFT" = "success" ] || blocked="$blocked release-draft($RESULT_DRAFT)"
+            else
+              add_fail sign "$RESULT_SIGN"
+              add_fail release-draft "$RESULT_DRAFT"
+            fi
+
+            if [ -n "$blocked" ]; then
+              echo "### BLOCKED — no candidate artifact, no release"
+              echo ""
+              echo "- failed stage(s):\`$blocked\`"
+              echo "- downstream stages were skipped because they need the failed stage"
+              echo "- nothing was uploaded, signed, drafted or published by this run"
+              echo "- open the failed job's log above, fix the cause, re-run"
+            elif [ "${DEDUP_SKIP:-false}" = "true" ]; then
+              echo "### SKIPPED by dedup — an existing candidate is still valid"
+              echo ""
+              echo "- scheduled run: an earlier successful run at the same fork sha and the same upstream immutable sha already has an unexpired candidate"
+              echo "- dedup: ${DEDUP_REASON:-n/a}"
+              echo "- prior run: #${DEDUP_PRIOR_RUN:-n/a}"
+              echo "- nothing was rebuilt, uploaded, signed, drafted, published or installed by this run"
+            else
+              echo "### Candidate built — nothing published, nothing installed"
+              echo ""
+              if [ "${CHANNEL:-}" = "draft" ]; then
+                echo "- manual draft run: signing and draft creation completed; the release is still a **DRAFT** and a human must publish it"
+              else
+                echo "- candidate only: nothing was signed, no release was created, nothing was installed"
+              fi
+              if [ "$trigger" = "schedule" ]; then
+                echo "- scheduled run (06:00 / 18:00 Asia/Shanghai): candidate only by design; no draft, no publish, no install"
+              fi
+            fi
             echo ""
             echo "> ### Building is not installing"
             echo ">"

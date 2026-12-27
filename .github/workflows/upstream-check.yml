@@ -1,23 +1,31 @@
 name: OneBot fork · upstream version check (read-only)
 
 # A read-only heads-up. It answers one question: "is there an official stable
-# tag newer than the baseline this fork's patch series is pinned to?"
+# tag newer than the baseline this fork's patch series is pinned to, or did
+# the pinned tag move upstream?"
 #
-# It is deliberately powerless:
+# The automatic candidate build lives in onebot-release.yml: every day at
+# 06:00 and 18:00 Asia/Shanghai (UTC 22:00 / 10:00) it resolves the numerically
+# latest stable vX.Y.Z tag of yetone/alma, locks that tag's sha and builds a
+# CANDIDATE (never a release) on top of the pinned patch series. This workflow
+# runs alongside it at the same times and is deliberately powerless:
 #   * permissions: contents: read — it cannot push, tag, release or dispatch,
 #   * it never calls the build workflow and never creates a workflow run,
 #   * it writes nothing to the repository; the answer goes to the run summary
 #     and the job log,
-#   * a newer official version makes the job report "sync needed" — it is a
-#     prompt for a human to run scripts/onebot/sync-upstream.sh and then trigger
-#     onebot-release.yml by hand.
+#   * a newer official version makes the job report "sync needed" — a prompt
+#     for a human to rebase the patch series with scripts/onebot/sync-upstream.sh
+#     when the scheduled candidate build cannot apply the series as written.
 #
 # Nothing here can start a build.
 
 on:
   schedule:
-    # daily, off the hour
-    - cron: '17 3 * * *'
+    # Same two daily slots as the candidate build in onebot-release.yml.
+    # GitHub cron is UTC; Asia/Shanghai is UTC+8 all year (no DST):
+    #   22:00 UTC = 06:00 Beijing, 10:00 UTC = 18:00 Beijing.
+    - cron: '0 22 * * *' # 06:00 Asia/Shanghai
+    - cron: '0 10 * * *' # 18:00 Asia/Shanghai
   workflow_dispatch:
 
 permissions:
@@ -58,10 +66,14 @@ jobs:
 
           raw="$(git ls-remote --tags "$UPSTREAM_URL")" || die "git ls-remote $UPSTREAM_URL failed"
 
+          # Stable = vMAJOR.MINOR.PATCH with no leading zeros (same rule as the
+          # upstream probe in onebot-release.yml). Pre-releases and four-part
+          # tags are not candidates; `sort -V` orders the numeric fields.
+          stable_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
           latest="$(printf '%s\n' "$raw" \
             | awk '{print $2}' \
             | sed -n 's|^refs/tags/||p' \
-            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+            | grep -E "$stable_re" \
             | sort -V \
             | tail -n 1)"
           [ -n "$latest" ] || die "$UPSTREAM_URL exposes no stable vX.Y.Z tag"
@@ -71,6 +83,8 @@ jobs:
           if [ -z "$latest_commit" ]; then
             latest_commit="$(printf '%s\n' "$raw" | awk -v r="refs/tags/$latest" '$2 == r { print $1 }')"
           fi
+          printf '%s' "$latest_commit" | grep -qE '^[0-9a-f]{40}$' \
+            || die "resolved commit '$latest_commit' for $latest is not a 40-hex sha"
 
           pinned_remote_commit="$(printf '%s\n' "$raw" \
             | awk -v r="refs/tags/$pinned_tag^{}" '$2 == r { print $1 }')"
@@ -103,9 +117,14 @@ jobs:
             echo "| pinned tag moved upstream | **$moved** |"
             echo "| status | $status |"
             echo ""
+            echo "> The automatic candidate build is \`onebot-release.yml\` at 06:00 and"
+            echo "> 18:00 Asia/Shanghai: it resolves this same latest stable tag, locks"
+            echo "> its sha and builds a candidate (never a release, never an install)."
             echo "> This job is read-only. It starts no build, creates no release and"
-            echo "> writes nothing. To act on it, run \`bash scripts/onebot/sync-upstream.sh\`"
-            echo "> locally, review and push, then trigger \`onebot-release.yml\` by hand."
+            echo "> writes nothing. If a scheduled candidate fails because the patch"
+            echo "> series no longer applies, run \`bash scripts/onebot/sync-upstream.sh\`"
+            echo "> locally, review and push, then let the schedule (or a manual run)"
+            echo "> rebuild the candidate."
           } >> "$GITHUB_STEP_SUMMARY"
 
           if [ "$status" != "up to date" ]; then
