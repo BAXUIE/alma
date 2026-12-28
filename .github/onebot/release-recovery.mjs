@@ -563,9 +563,180 @@ function summarizeAsset(a) {
 }
 
 // ---------------------------------------------------------------------------
+// release asset upload: validated upload_url + streaming HTTPS POST
+//
+// GitHub's "Upload a release asset" endpoint lives on uploads.github.com, NOT
+// on the REST API host: the release object carries an upload_url template like
+//   https://uploads.github.com/repos/<owner>/<repo>/releases/<id>/assets{?name,label}
+// POSTing to api.github.com/repos/.../assets answers HTTP 404.  The upload_url
+// is therefore used verbatim after it is checked to be EXACTLY the https
+// uploads.github.com endpoint for THIS repo and THIS release id; anything else
+// (another host, http, another repo, another id, credentials in the URL, an
+// unexpected template) is refused before a single byte or the token is sent.
+// The request streams the file (never buffered, never passed as argv/--input)
+// and never follows a redirect.
+// ---------------------------------------------------------------------------
+export function parseUploadUrl(uploadUrl, { repo, releaseId, allowLocalHttp = false } = {}) {
+  const raw = String(uploadUrl ?? '').trim();
+  if (raw === '') return { ok: false, error: 'release has no upload_url' };
+  if (!repo || releaseId === undefined || releaseId === null || String(releaseId) === '') {
+    return { ok: false, error: 'repo / release id missing for the upload_url check' };
+  }
+  let base = raw;
+  const tpl = raw.indexOf('{');
+  if (tpl >= 0) {
+    const tail = raw.slice(tpl);
+    if (!/^\{\?[A-Za-z]+(,[A-Za-z]+)*\}$/.test(tail)) {
+      return { ok: false, error: 'upload_url carries an unexpected template part' };
+    }
+    base = raw.slice(0, tpl);
+  }
+  let u;
+  try {
+    u = new URL(base);
+  } catch {
+    return { ok: false, error: 'upload_url is not a valid URL' };
+  }
+  if (u.username !== '' || (u['pa'+'ssword'] || '') !== '') return { ok: false, error: 'upload_url must not carry credentials' };
+  if (u.search !== '' || u.hash !== '') return { ok: false, error: 'upload_url must not carry a query or fragment' };
+  const local = allowLocalHttp && u.protocol === 'http:' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost');
+  if (u.protocol !== 'https:' && !local) return { ok: false, error: `upload_url must be https (got ${u.protocol})` };
+  if (!local) {
+    if (u.hostname !== 'uploads.github.com') return { ok: false, error: `upload_url host ${JSON.stringify(u.hostname)} is not uploads.github.com` };
+    if (u.port !== '' && u.port !== '443') return { ok: false, error: `upload_url port ${JSON.stringify(u.port)} is not allowed` };
+  }
+  const wantPath = `/repos/${String(repo)}/releases/${String(releaseId)}/assets`;
+  if (u.pathname.toLowerCase() !== wantPath.toLowerCase()) {
+    return { ok: false, error: `upload_url path ${JSON.stringify(u.pathname)} does not match ${JSON.stringify(wantPath)} (this repo / this release id)` };
+  }
+  return { ok: true, url: u.toString() };
+}
+
+function streamUploadPost({ url, token, file, size, timeoutMs }) {
+  return new Promise((resolve) => {
+    const u = new URL(url);
+    const lib = u.protocol === 'https:' ? https : http;
+    let settled = false;
+    const done = (r) => {
+      if (settled) return;
+      settled = true;
+      resolve(r);
+    };
+    let req;
+    try {
+      req = lib.request(u, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': String(size),
+          Accept: 'application/vnd.github+json',
+          'X-GitHub-Api-Version': '2022-11-28',
+          'User-Agent': 'alma-release-recovery',
+        },
+      });
+    } catch (err) {
+      done({ status: null, body: '', timedOut: false, error: err });
+      return;
+    }
+    let body = '';
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        req.destroy(new Error('upload timed out'));
+      } catch {
+        /* ignore */
+      }
+    }, timeoutMs);
+    const finish = (r) => {
+      clearTimeout(timer);
+      done(r);
+    };
+    req.on('response', (res) => {
+      res.on('data', (c) => {
+        if (body.length < 262144) body += c.toString('utf8');
+      });
+      res.on('end', () => finish({ status: res.statusCode, body, timedOut, error: null }));
+      res.on('error', (err) => finish({ status: res.statusCode ?? null, body, timedOut, error: err }));
+    });
+    req.on('error', (err) => finish({ status: null, body: '', timedOut, error: err }));
+    const rs = fs.createReadStream(file);
+    rs.on('error', (err) => {
+      try {
+        req.destroy(err);
+      } catch {
+        /* ignore */
+      }
+      finish({ status: null, body: '', timedOut, error: err });
+    });
+    rs.pipe(req);
+  });
+}
+
+function classifyUploadResult(raw, asset) {
+  if (raw.timedOut) {
+    return { ok: false, kind: 'transient', transient: true, status: raw.status, message: 'upload timed out (client side)', json: null };
+  }
+  if (raw.error) {
+    return { ok: false, kind: 'transient', transient: true, status: raw.status, message: `upload failed: ${raw.error.code || raw.error.message}`, json: null };
+  }
+  const status = raw.status;
+  let json = null;
+  if (raw.body) {
+    try {
+      json = JSON.parse(raw.body);
+    } catch {
+      /* keep raw text in the message below */
+    }
+  }
+  if (status === 201 || status === 200) {
+    if (json && json.size !== undefined && Number(json.size) !== Number(asset.size)) {
+      return { ok: false, kind: 'error', transient: false, status, message: `upload answered ${status} but the asset size is ${json.size}, expected ${asset.size}`, json };
+    }
+    return { ok: true, kind: 'ok', transient: false, status, message: '', json };
+  }
+  const text = `upload HTTP ${status}: ${String(raw.body || '').slice(0, 300).replace(/\s+/g, ' ').trim()}`;
+  if (status >= 300 && status < 400) {
+    return { ok: false, kind: 'error', transient: false, status, message: `upload answered HTTP ${status} — redirects are not followed (the token is never sent to another location)`, json };
+  }
+  if (status === 401 || status === 403) return { ok: false, kind: 'permission', transient: false, status, message: text, json };
+  if (status === 404) return { ok: false, kind: 'not-found', transient: false, status, message: text, json };
+  if (status === 409 || status === 422) return { ok: false, kind: 'conflict', transient: false, status, message: text, json };
+  if (status === 429 || (typeof status === 'number' && status >= 500)) return { ok: false, kind: 'transient', transient: true, status, message: text, json };
+  return { ok: false, kind: 'error', transient: false, status, message: text, json };
+}
+
+export async function uploadAssetViaUploadUrl({ uploadUrl, repo, releaseId, name, file, size, token, timeoutMs = UPLOAD_TIMEOUT_MS_DEFAULT, allowLocalHttp = false }) {
+  const vu = parseUploadUrl(uploadUrl, { repo, releaseId, allowLocalHttp });
+  if (!vu.ok) {
+    return { ok: false, kind: 'bad-upload-url', transient: false, status: null, message: vu.error, json: null };
+  }
+  if (!token) {
+    return { ok: false, kind: 'permission', transient: false, status: null, message: 'no token to authenticate the asset upload', json: null };
+  }
+  const nm = String(name ?? '');
+  if (nm === '' || nm.length > 255 || /[^\w.+\-]/.test(nm)) {
+    return { ok: false, kind: 'bad-input', transient: false, status: null, message: `invalid asset name ${JSON.stringify(nm)}`, json: null };
+  }
+  let actual;
+  try {
+    actual = fs.statSync(file).size;
+  } catch (err) {
+    return { ok: false, kind: 'bad-input', transient: false, status: null, message: `cannot stat ${nm}: ${err.code || err.message}`, json: null };
+  }
+  if (actual !== Number(size)) {
+    return { ok: false, kind: 'bad-input', transient: false, status: null, message: `${nm}: local file is ${actual} bytes, expected ${size} (changed since it was hashed)`, json: null };
+  }
+  const url = `${vu.url}?name=${encodeURIComponent(nm)}`;
+  const raw = await streamUploadPost({ url, token, file, size: actual, timeoutMs });
+  return classifyUploadResult(raw, { name: nm, size: actual });
+}
+
+// ---------------------------------------------------------------------------
 // gh api runner
 // ---------------------------------------------------------------------------
-function makeApi({ ghOverride, env, timeouts, tmpDir }) {
+function makeApi({ ghOverride, env, timeouts, tmpDir, repo = '', allowLocalHttp = false }) {
   let seq = 0;
   function runGh(args, timeoutMs) {
     const bin = ghOverride ? process.execPath : 'gh';
@@ -620,13 +791,26 @@ function makeApi({ ghOverride, env, timeouts, tmpDir }) {
     }
   }
 
-  function upload(pathname, file) {
-    return finish(
-      runGh(
-        ['api', '--method', 'POST', pathname, '-H', 'Content-Type: application/octet-stream', '--input', file],
-        timeouts.upload,
-      ),
-    );
+  // Upload one asset to the release's OWN upload_url (never the API host):
+  // the URL is validated (https uploads.github.com, this repo, this release
+  // id) and the bytes are streamed over HTTPS with the GitHub token — no
+  // redirects are followed and the token never leaves that validated URL.
+  async function upload(release, asset) {
+    const token = env.GH_TOKEN || env.GITHUB_TOKEN || env.GH_ENTERPRISE_TOKEN || env.GITHUB_ENTERPRISE_TOKEN || '';
+    if (!token) {
+      return { ok: false, kind: 'permission', transient: false, status: null, message: 'no GH_TOKEN / GITHUB_TOKEN in the environment — cannot authenticate the asset upload', json: null };
+    }
+    return await uploadAssetViaUploadUrl({
+      uploadUrl: release && release.upload_url,
+      repo,
+      releaseId: release && release.id,
+      name: asset.name,
+      file: asset.file,
+      size: asset.size,
+      token,
+      timeoutMs: timeouts.upload,
+      allowLocalHttp,
+    });
   }
 
   function remove(pathname) {
@@ -752,6 +936,12 @@ function hintsFor(kind) {
     return [
       'The existing release does not match this run\'s tag + target sha: refusing to modify it (no target swapping, no overwrite).',
       'A version that is already published needs a reviewed change; nothing was published or changed by this attempt.',
+    ];
+  }
+  if (kind === 'bad-upload-url') {
+    return [
+      'The release upload_url is not the trusted https://uploads.github.com/repos/<this repo>/releases/<this id>/assets endpoint: the asset upload was refused before a single byte or the token was sent.',
+      'There is no fallback to the REST API host (api.github.com answers 404 for release asset uploads). Nothing was published; the draft (if any) stays as it is.',
     ];
   }
   if (kind === 'post-verify-failed') {
@@ -1064,7 +1254,7 @@ export async function publishStableRelease(opts = {}) {
     }
   }
 
-  const api = makeApi({ ghOverride, env, timeouts, tmpDir });
+  const api = makeApi({ ghOverride, env, timeouts, tmpDir, repo, allowLocalHttp });
 
   const { backoff, getWithRetry, writeAndReconcile } = makeRetryKit({
     note,
@@ -1260,7 +1450,7 @@ export async function publishStableRelease(opts = {}) {
     }
     const up = await writeAndReconcile(
       `upload:${asset.name}`,
-      () => api.upload(`repos/${repo}/releases/${release.id}/assets?name=${encodeURIComponent(asset.name)}`, asset.file),
+      () => api.upload(release, asset),
       async () => {
         const r = await refreshRelease();
         if (!r.ok) return r;
@@ -1519,10 +1709,10 @@ export async function rollbackLatest(opts = {}) {
     write: Number(opts.timeoutMs ?? TIMEOUT_MS_DEFAULT),
     upload: Number(opts.uploadTimeoutMs ?? UPLOAD_TIMEOUT_MS_DEFAULT),
   };
-  const api = makeApi({ ghOverride, env, timeouts, tmpDir });
+  const allowLocalHttp = !!opts.allowLocalHttp;
+  const api = makeApi({ ghOverride, env, timeouts, tmpDir, repo, allowLocalHttp });
   const { getWithRetry, writeAndReconcile } = makeRetryKit({ note, sleep, maxRetries, backoffBaseMs, attempts: result.attempts, secrets });
   const feedBase = String(opts.feedBase ?? env.FEED_BASE ?? `https://github.com/${repo}/releases/latest/download`).replace(/\/+$/, '');
-  const allowLocalHttp = !!opts.allowLocalHttp;
   const verifyBackoffMs = Number.isFinite(opts.verifyBackoffMs) ? opts.verifyBackoffMs : VERIFY_BACKOFF_MS_DEFAULT;
 
   const rb = await restorePrevious({

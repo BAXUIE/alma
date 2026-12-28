@@ -26,9 +26,9 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { publishStableRelease, redact, classifyGhResult } from './release-recovery.mjs';
+import { publishStableRelease, redact, classifyGhResult, parseUploadUrl, uploadAssetViaUploadUrl } from './release-recovery.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const script = path.join(here, 'release-recovery.mjs');
@@ -137,7 +137,7 @@ else if (method === 'PATCH' && /^repos\/[^/]+\/[^/]+\/releases\/\d+$/.test(p)) {
   else op = 'edit';
 } else if (method === 'POST' && /^repos\/[^/]+\/[^/]+\/releases\/\d+\/assets\?name=/.test(p)) {
   uploadName = decodeURIComponent(p.slice(p.indexOf('name=') + 5));
-  op = 'upload:' + uploadName;
+  op = 'upload-api-host:' + uploadName;
 } else if (method === 'DELETE' && /^repos\/[^/]+\/[^/]+\/releases\/assets\/\d+$/.test(p)) op = 'delete-asset';
 if (op === 'create' && !reqBody) reqBody = JSON.parse(fs.readFileSync(inputFile, 'utf8'));
 
@@ -179,6 +179,15 @@ if (failure && !appliesAfter) {
   record(mode);
   if (mode === 'timeout_no_apply' || mode === 'network') failMsg('error connecting to api.github.com: i/o timeout');
   else failMsg(HTTP_MSG[mode] || ('gh: failed (HTTP ' + mode + ')'));
+  save();
+  process.exit(1);
+}
+// Release asset uploads live on uploads.github.com; POSTing one to the REST
+// API host is what GitHub answers 404 for. Keep that here so the module can
+// never fall back to the old host unnoticed.
+if (op.indexOf('upload-api-host:') === 0) {
+  record('404');
+  failMsg(HTTP_MSG['404']);
   save();
   process.exit(1);
 }
@@ -234,15 +243,6 @@ if (op === 'list') {
     if (reqBody.make_latest === 'true') state.latest = r.tag_name;
     out = r;
   }
-} else if (op.indexOf('upload:') === 0) {
-  const r = findById(relId);
-  if (!r) notFound = true;
-  else {
-    const buf = fs.readFileSync(inputFile);
-    const asset = { id: state.nextAssetId++, name: uploadName, size: buf.length, digest: 'sha256:' + crypto.createHash('sha256').update(buf).digest('hex'), state: 'uploaded', _b64: buf.toString('base64') };
-    r.assets.push(asset);
-    out = asset;
-  }
 } else if (op === 'delete-asset') {
   const aid = p.slice(p.lastIndexOf('/') + 1);
   for (const r of state.releases) {
@@ -270,6 +270,14 @@ if (failure) { // *_after modes: the server applied the write, the client still 
   save();
   process.exit(1);
 }
+function withUploadUrl(r) {
+  if (!r || typeof r !== 'object' || r.id === undefined) return r;
+  const c = Object.assign({}, r);
+  if (!c.upload_url && state.uploadBase) c.upload_url = state.uploadBase + '/repos/BAXUIE/alma/releases/' + r.id + '/assets{?name,label}';
+  return c;
+}
+if (Array.isArray(out)) out = out.map(withUploadUrl);
+else if (out && out.id !== undefined) out = withUploadUrl(out);
 record(null);
 save();
 if (rawOut) process.stdout.write(rawOut);
@@ -394,7 +402,105 @@ function feedHandler(world) {
   };
 }
 
-async function writeWorld({ state = baseState(), failures = null, assets = ASSET_BYTES, override = {}, scenario = {} } = {}) {
+function uploadHandler(world, req, res) {
+  const raw = String(req.url || '');
+  const m = /^\/repos\/([^/]+)\/([^/]+)\/releases\/(\d+)\/assets\?name=(.+)$/.exec(raw);
+  const repoSlug = m ? `${m[1]}/${m[2]}` : '';
+  const rid = m ? m[3] : null;
+  const name = m ? decodeURIComponent(m[4]) : null;
+  const chunks = [];
+  let n = 0;
+  req.on('data', (c) => {
+    chunks.push(c);
+    n += c.length;
+  });
+  req.on('end', () => {
+    const buf = Buffer.concat(chunks);
+    const entry = {
+      repo: repoSlug,
+      releaseId: rid,
+      name,
+      size: n,
+      sha256: sha256(buf),
+      authorization: String(req.headers.authorization || ''),
+      contentType: String(req.headers['content-type'] || ''),
+      contentLength: String(req.headers['content-length'] || ''),
+      status: 0,
+    };
+    world.uploads.push(entry);
+    if (entry.authorization !== `Bearer ${TOKEN}`) {
+      entry.status = 401;
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end('{"message":"Bad credentials"}');
+      return;
+    }
+    if (entry.contentType !== 'application/octet-stream') {
+      entry.status = 415;
+      res.writeHead(415);
+      res.end();
+      return;
+    }
+    if (entry.contentLength !== String(n)) {
+      entry.status = 400;
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end('{"message":"Content-Length mismatch"}');
+      return;
+    }
+    let mode = null;
+    for (let i = 0; i < (world.uploadFailures || []).length; i += 1) {
+      const f = world.uploadFailures[i];
+      if (f.name !== '*' && f.name !== name) continue;
+      const used = world.uploadFailCounts[i] || 0;
+      const times = f.times === undefined ? 1 : f.times;
+      if (used < times) {
+        world.uploadFailCounts[i] = used + 1;
+        mode = f.mode;
+        break;
+      }
+    }
+    if (mode === '302') {
+      entry.status = 302;
+      res.writeHead(302, { location: `/evil-redirect?name=${encodeURIComponent(name)}` });
+      res.end();
+      return;
+    }
+    if (mode && mode !== 'timeout_after') {
+      const code = Number(mode) || 500;
+      entry.status = code;
+      res.writeHead(code, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ message: `simulated upload failure HTTP ${code}` }));
+      return;
+    }
+    const st = JSON.parse(fs.readFileSync(world.statePath, 'utf8'));
+    const rel = (st.releases || []).find((r) => String(r.id) === String(rid));
+    if (!rel) {
+      entry.status = 404;
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end('{"message":"Not Found"}');
+      return;
+    }
+    if ((rel.assets || []).some((a) => a.name === name)) {
+      entry.status = 422;
+      res.writeHead(422, { 'content-type': 'application/json' });
+      res.end('{"message":"already_exists"}');
+      return;
+    }
+    const asset = { id: st.nextAssetId++, name, size: buf.length, digest: `sha256:${sha256(buf)}`, _b64: buf.toString('base64') };
+    rel.assets.push(asset);
+    fs.writeFileSync(world.statePath, JSON.stringify(st), 'utf8');
+    entry.status = 201;
+    if (mode === 'timeout_after') {
+      try {
+        req.socket.destroy();
+      } catch { /* ignore */ }
+      return;
+    }
+    res.writeHead(201, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ id: asset.id, name: asset.name, size: asset.size, digest: asset.digest }));
+  });
+}
+
+async function writeWorld({ state = baseState(), failures = null, assets = ASSET_BYTES, override = {}, scenario = {}, uploadFailures = null } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'recovery-t-'));
   WORLDS.push(dir);
   const assetsDir = path.join(dir, 'release-assets');
@@ -414,11 +520,32 @@ async function writeWorld({ state = baseState(), failures = null, assets = ASSET
     override,
     state: () => JSON.parse(fs.readFileSync(world.statePath, 'utf8')),
   };
-  const server = http.createServer(feedHandler(world));
+  world.uploads = [];
+  world.uploadFailures = uploadFailures || [];
+  world.uploadFailCounts = {};
+  world.evilHits = 0;
+  const server = http.createServer((req, res) => {
+    const u = String(req.url || '');
+    if (u.startsWith('/evil-redirect')) {
+      world.evilHits += 1;
+      res.writeHead(200);
+      res.end('should never be reached');
+      return;
+    }
+    if (req.method === 'POST' && /^\/repos\/[^/]+\/[^/]+\/releases\/\d+\/assets\?name=/.test(u)) {
+      uploadHandler(world, req, res);
+      return;
+    }
+    feedHandler(world)(req, res);
+  });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   SERVERS.push(server);
   world.server = server;
-  world.feedBase = `http://127.0.0.1:${server.address().port}/BAXUIE/alma/releases/latest/download`;
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  world.feedBase = `${baseUrl}/BAXUIE/alma/releases/latest/download`;
+  world.uploadBase = baseUrl;
+  state.uploadBase = baseUrl;
+  fs.writeFileSync(world.statePath, JSON.stringify(state), 'utf8');
   return world;
 }
 
@@ -501,7 +628,9 @@ test('positive: publish runs the full chain (readback, previous stable, public v
   for (const a of rel.assets) assert.equal(a.digest, `sha256:${sha256(ASSET_BYTES[a.name])}`);
   const ops = st.calls.map((c) => c.op);
   assert.equal(ops.filter((o) => o === 'create').length, 1);
-  assert.equal(ops.filter((o) => o.startsWith('upload:')).length, 3);
+  assert.equal(w.uploads.length, 3, 'three assets uploaded to the upload_url host');
+  assert.ok(w.uploads.every((u) => u.status === 201 && u.authorization === `Bearer ${TOKEN}` && u.contentType === 'application/octet-stream'));
+  assert.equal(ops.filter((o) => o.startsWith('upload-api-host:')).length, 0, 'never uploads to the REST API host');
   assert.equal(ops.filter((o) => o === 'publish').length, 1);
   assert.equal(ops.filter((o) => o === 'get-asset').length, 3, 'every draft asset read back byte-for-byte before publish');
   // never creates a git tag / ref and only ever targets this run's sha
@@ -555,7 +684,7 @@ test("resume: this run's draft with partial assets only uploads the missing / mi
   const st = w.state();
   const ops = st.calls.map((c) => c.op);
   assert.equal(ops.filter((o) => o === 'create').length, 0, 'draft reused, not recreated');
-  const uploads = st.calls.filter((c) => c.op.startsWith('upload:')).map((c) => c.op.slice(7)).sort();
+  const uploads = w.uploads.map((u) => u.name).sort();
   assert.deepEqual(uploads, ['SHA256SUMS.txt', ZIP_NAME].sort(), 'only the missing and the stale asset are uploaded');
   assert.equal(ops.filter((o) => o === 'delete-asset').length, 1, 'the stale asset was removed first');
   assert.equal(st.latest, TAG);
@@ -585,7 +714,7 @@ test('transient: a 502 on create is retried with exponential backoff (1s, 2s) an
 });
 
 test('transient: retries stop at 3 (4 attempts), nothing is published, old release kept', async () => {
-  const w = await writeWorld({ failures: [{ op: 'upload:latest.yml', mode: '502', times: 99 }] });
+  const w = await writeWorld({ uploadFailures: [{ name: 'latest.yml', mode: '502', times: 99 }] });
   const out = await runCli(w);
   assert.equal(out.status, 1);
   assert.equal(out.result.ok, false);
@@ -593,7 +722,7 @@ test('transient: retries stop at 3 (4 attempts), nothing is published, old relea
   assert.equal(out.result.failedAt, 'upload:latest.yml');
   const st = w.state();
   assert.equal(st.calls.filter((c) => c.op === 'create').length, 1);
-  assert.equal(st.calls.filter((c) => c.op === 'upload:latest.yml').length, 4, '1 attempt + 3 retries');
+  assert.equal(w.uploads.filter((u) => u.name === 'latest.yml').length, 4, '1 attempt + 3 retries');
   assert.equal(st.calls.filter((c) => c.op === 'publish').length, 0);
   assert.equal(st.latest, OLD_TAG, 'old release stays latest');
   assert.equal(st.releases.find((x) => x.tag_name === TAG).draft, true, 'draft stays a draft');
@@ -616,11 +745,11 @@ test('timeout after create that actually succeeded: reconciled, not created twic
 });
 
 test('timeout after upload that actually succeeded: reconciled, not uploaded twice', async () => {
-  const w = await writeWorld({ failures: [{ op: `upload:${ZIP_NAME}`, mode: 'timeout_after', times: 1 }] });
+  const w = await writeWorld({ uploadFailures: [{ name: ZIP_NAME, mode: 'timeout_after', times: 1 }] });
   const out = await runCli(w);
   assert.equal(out.status, 0, out.stderr + out.stdout);
   assert.equal(out.result.outcome, 'published');
-  assert.equal(w.state().calls.filter((c) => c.op === `upload:${ZIP_NAME}`).length, 1);
+  assert.equal(w.uploads.filter((u) => u.name === ZIP_NAME).length, 1);
 });
 
 test('timeout after publish that actually succeeded: reconciled as published', async () => {
@@ -991,4 +1120,173 @@ test('input validation refuses a non-sha target or mismatched tag before any API
   assert.equal(r2.ok, false);
   assert.equal(r2.kind, 'bad-input');
   assert.equal(w.state().calls.length, 0, 'no API call made on bad input');
+});
+
+// ---------------------------------------------------------------------------
+// upload_url: strict host / repo / release-id validation, streaming upload
+// ---------------------------------------------------------------------------
+test('parseUploadUrl: only the exact https uploads.github.com / this repo / this release id endpoint is accepted', () => {
+  const ok = parseUploadUrl('https://uploads.github.com/repos/BAXUIE/alma/releases/500444310/assets{?name,label}', { repo: 'BAXUIE/alma', releaseId: 500444310 });
+  assert.equal(ok.ok, true, ok.error);
+  assert.equal(ok.url, 'https://uploads.github.com/repos/BAXUIE/alma/releases/500444310/assets');
+  const bad = [
+    ['http://uploads.github.com/repos/BAXUIE/alma/releases/500444310/assets', 'https'],
+    ['https://evil.example/repos/BAXUIE/alma/releases/500444310/assets', 'uploads\\.github\\.com'],
+    ['https://uploads.github.com.evil.example/repos/BAXUIE/alma/releases/500444310/assets', 'uploads\\.github\\.com'],
+    ['https://uploads.github.com@evil.example/repos/BAXUIE/alma/releases/500444310/assets', 'credentials'],
+    ['https://user:' + 'pw' + '@uploads.github.com/repos/BAXUIE/alma/releases/500444310/assets', 'credentials'],
+    ['https://uploads.github.com:8443/repos/BAXUIE/alma/releases/500444310/assets', 'port'],
+    ['https://uploads.github.com/repos/BAXUIE/other/releases/500444310/assets', 'path'],
+    ['https://uploads.github.com/repos/BAXUIE/alma/releases/999/assets', 'path'],
+    ['https://uploads.github.com/repos/BAXUIE/alma/releases/500444310/assets?x=1', 'query'],
+    ['https://uploads.github.com/repos/BAXUIE/alma/releases/500444310/assets{?x', 'template'],
+    ['https://api.github.com/repos/BAXUIE/alma/releases/500444310/assets', 'uploads\\.github\\.com'],
+    ['', 'no upload_url'],
+  ];
+  for (const [u, want] of bad) {
+    const r = parseUploadUrl(u, { repo: 'BAXUIE/alma', releaseId: 500444310 });
+    assert.equal(r.ok, false, u);
+    assert.match(String(r.error), new RegExp(want), u);
+  }
+  // local http is allowed only with allowLocalHttp for 127.0.0.1 / localhost
+  const localUrl = 'http://127.0.0.1:8080/repos/BAXUIE/alma/releases/500444310/assets';
+  assert.equal(parseUploadUrl(localUrl, { repo: 'BAXUIE/alma', releaseId: 500444310 }).ok, false);
+  assert.equal(parseUploadUrl(localUrl, { repo: 'BAXUIE/alma', releaseId: 500444310, allowLocalHttp: true }).ok, true);
+  assert.equal(parseUploadUrl('http://evil.example:8080/repos/BAXUIE/alma/releases/500444310/assets', { repo: 'BAXUIE/alma', releaseId: 500444310, allowLocalHttp: true }).ok, false);
+});
+
+test('upload_url: the old API host (api.github.com) is refused before any request — no fallback, nothing sent', async () => {
+  const draft = {
+    id: 9, tag_name: TAG, name: `OneBot fork ${VERSION}`, body: '## OneBot fork release\n\nBuilt on official upstream.\n', draft: true, prerelease: false, target_commitish: TARGET,
+    upload_url: 'https://api.github.com/repos/BAXUIE/alma/releases/9/assets{?name,label}',
+    assets: [],
+  };
+  const w = await writeWorld({ state: baseState({ releases: [baseState().releases[0], draft] }) });
+  const out = await runCli(w);
+  assert.equal(out.status, 1);
+  assert.equal(out.result.kind, 'bad-upload-url');
+  assert.equal(out.result.failedAt, 'upload:SHA256SUMS.txt');
+  assert.match(out.result.diagnostics.message, /uploads\.github\.com/);
+  assert.equal(w.uploads.length, 0, 'not a single byte was sent');
+  assert.equal(w.state().calls.filter((c) => c.op.startsWith('upload-api-host:')).length, 0, 'never posted to the API host either');
+  assert.equal(w.state().releases.find((r) => r.tag_name === TAG).assets.length, 0);
+  assert.equal(w.state().latest, OLD_TAG);
+});
+
+test('upload_url: a malicious host in the release upload_url is refused before any request (no token leak)', async () => {
+  const draft = {
+    id: 9, tag_name: TAG, name: `OneBot fork ${VERSION}`, body: '## OneBot fork release\n\nBuilt on official upstream.\n', draft: true, prerelease: false, target_commitish: TARGET,
+    upload_url: 'https://attacker.example/repos/BAXUIE/alma/releases/9/assets{?name,label}',
+    assets: [],
+  };
+  const w = await writeWorld({ state: baseState({ releases: [baseState().releases[0], draft] }) });
+  const out = await runCli(w);
+  assert.equal(out.status, 1);
+  assert.equal(out.result.kind, 'bad-upload-url');
+  assert.equal(w.uploads.length, 0);
+  assert.ok(!out.stdout.includes(TOKEN), 'token leaked to stdout');
+  assert.ok(!out.stderr.includes(TOKEN), 'token leaked to stderr');
+  assert.ok(!JSON.stringify(out.result).includes(TOKEN), 'token leaked to result');
+  assert.equal(w.state().releases.find((r) => r.tag_name === TAG).assets.length, 0);
+});
+
+test('upload: a redirect answer is never followed (the token stays on the validated host)', async () => {
+  const w = await writeWorld({ uploadFailures: [{ name: '*', mode: '302', times: 1 }] });
+  const out = await runCli(w);
+  assert.equal(out.status, 1);
+  assert.equal(out.result.kind, 'error');
+  assert.match(out.result.diagnostics.message, /redirects are not followed/);
+  assert.equal(w.evilHits, 0, 'the redirect target was never contacted');
+  assert.equal(w.state().releases.find((r) => r.tag_name === TAG).assets.length, 0);
+  assert.equal(w.state().latest, OLD_TAG);
+});
+
+test('upload: wrong credentials are refused by the upload host (401 -> permission, not retried)', async () => {
+  const w = await writeWorld();
+  const bad = await uploadAssetViaUploadUrl({
+    uploadUrl: `${w.uploadBase}/repos/BAXUIE/alma/releases/1/assets{?name,label}`,
+    repo: 'BAXUIE/alma', releaseId: 1, name: 'x.bin', file: path.join(w.assetsDir, 'SHA256SUMS.txt'),
+    size: fs.statSync(path.join(w.assetsDir, 'SHA256SUMS.txt')).size,
+    token: 'wrong' + '-token', timeoutMs: 30000, allowLocalHttp: true,
+  });
+  assert.equal(bad.ok, false);
+  assert.equal(bad.kind, 'permission');
+  assert.equal(bad.status, 401);
+  assert.equal(bad.transient, false);
+});
+
+test('310MB asset streams to the upload_url host without buffering the file in memory', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'recovery-big-'));
+  WORLDS.push(dir);
+  const bigPath = path.join(dir, 'alma-big-win-x64.zip');
+  const chunk = crypto.randomBytes(1 << 20);
+  const h256 = crypto.createHash('sha256');
+  const fd = fs.openSync(bigPath, 'w');
+  try {
+    for (let i = 0; i < 310; i += 1) {
+      fs.writeSync(fd, chunk);
+      h256.update(chunk);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  const wantSha = h256.digest('hex');
+  const wantSize = 310 * (1 << 20);
+  const got = { bytes: 0, sha256: '', chunks: 0, auth: '', ct: '', clen: '' };
+  const server = http.createServer((req, res) => {
+    const h = crypto.createHash('sha256');
+    let n = 0;
+    req.on('data', (c) => {
+      h.update(c);
+      n += c.length;
+      got.chunks += 1;
+    });
+    req.on('end', () => {
+      got.bytes = n;
+      got.sha256 = h.digest('hex');
+      got.auth = String(req.headers.authorization || '');
+      got.ct = String(req.headers['content-type'] || '');
+      got.clen = String(req.headers['content-length'] || '');
+      res.writeHead(201, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 1, name: 'alma-big-win-x64.zip', size: n, digest: `sha256:${got.sha256}` }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  SERVERS.push(server);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const uploadUrl = `${base}/repos/BAXUIE/alma/releases/77/assets{?name,label}`;
+  const childScript = `
+    const peak = { v: 0 };
+    const timer = setInterval(() => { const m = process.memoryUsage().rss; if (m > peak.v) peak.v = m; }, 25);
+    import(${JSON.stringify(pathToFileURL(script).href)}).then(async (m) => {
+      const r = await m.uploadAssetViaUploadUrl({
+        uploadUrl: process.env.UPLOAD_URL, repo: 'BAXUIE/alma', releaseId: 77,
+        name: 'alma-big-win-x64.zip', file: process.argv[1], size: Number(process.env.UPLOAD_SIZE),
+        token: process.env.UPLOAD_TOKEN, timeoutMs: 180000, allowLocalHttp: true,
+      });
+      clearInterval(timer);
+      console.log(JSON.stringify({ ok: r.ok, status: r.status, kind: r.kind, peakMB: Math.round(peak.v / 1048576) }));
+    });
+  `;
+  const res = await new Promise((resolve) => {
+    const child = spawn(process.execPath, ['-e', childScript, bigPath], {
+      env: { ...process.env, UPLOAD_URL: uploadUrl, UPLOAD_SIZE: String(wantSize), UPLOAD_TOKEN: TOKEN },
+      windowsHide: true,
+    });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (d) => { out += d; });
+    child.stderr.on('data', (d) => { err += d; });
+    child.on('close', (code) => resolve({ code, out, err }));
+  });
+  assert.equal(res.code, 0, res.err);
+  const line = JSON.parse(res.out.trim().split(/\r?\n/).pop());
+  assert.equal(line.ok, true, res.out + res.err);
+  assert.equal(got.bytes, wantSize);
+  assert.equal(got.sha256, wantSha);
+  assert.equal(got.auth, `Bearer ${TOKEN}`);
+  assert.equal(got.ct, 'application/octet-stream');
+  assert.equal(got.clen, String(wantSize));
+  assert.ok(got.chunks > 1000, `streamed in chunks (${got.chunks})`);
+  assert.ok(line.peakMB < 220, `rss stayed bounded (${line.peakMB} MB) for a 310 MB upload`);
 });
