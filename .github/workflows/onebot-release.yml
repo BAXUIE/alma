@@ -496,7 +496,7 @@ jobs:
           if [ "$EVENT_NAME" = "schedule" ]; then
             case "${SCHEDULE:-}" in
               '47 22 * * *'|'47 10 * * *')
-                read -r slot_iso slot_from now_iso <<< "$(python3 - "$SCHEDULE" <<'PY'
+                read -r slot_iso slot_from slot_to now_iso <<< "$(python3 - "$SCHEDULE" <<'PY'
           import datetime, os, re, sys
           m = re.match(r"^(\d+) (\d+) \* \* \*$", sys.argv[1])
           bhour = int(m.group(2))
@@ -508,7 +508,7 @@ jobs:
           if slot > now:
               slot -= datetime.timedelta(days=1)
           f = lambda d: d.strftime("%Y-%m-%dT%H:%M:%SZ")
-          print(f(slot), f(slot - datetime.timedelta(minutes=10)), f(now))
+          print(f(slot), f(slot - datetime.timedelta(minutes=10)), f(slot + datetime.timedelta(hours=3)), f(now))
           PY
           )"
                 if ! slot_runs="$(gh api "repos/$THIS_REPO/actions/workflows/$WORKFLOW_FILE/runs?event=schedule&created=%3E%3D${slot_from}&per_page=100" \
@@ -528,6 +528,12 @@ jobs:
                   while IFS=$'\t' read -r rid rstatus rconcl rcreated; do
                     [ -n "${rid:-}" ] || continue
                     [ "$rid" != "$THIS_RUN_ID" ] || continue
+                    # Only [slot-10m, slot+3h] belongs to this slot: a long
+                    # delayed catch-up must never see the NEXT day's primary
+                    # run (cross-UTC-date / cross-slot misjudgement guard).
+                    if [ -n "${rcreated:-}" ] && { [ "$rcreated" \< "$slot_from" ] || [ "$rcreated" \> "$slot_to" ]; }; then
+                      continue
+                    fi
                     case "$rstatus" in
                       completed)
                         if [ "$rconcl" = "success" ]; then
@@ -1225,6 +1231,47 @@ jobs:
           [ "$passed" -eq "$expected" ] || die "only $passed of $expected TestFork* tests reported PASS"
           echo "nupdate TestFork* series: $passed/$expected PASS"
 
+      # Native updater acceptance on the SAME materialized tree the gate
+      # verified (onebot-tree), on Windows, BEFORE anything is built, packaged,
+      # signed or published. The runner overlays its _test.go acceptance files
+      # into the tree (never into the patch series), runs the nupdate/app
+      # acceptance gates (simulated updater: signed local feed, tamper/refusal,
+      # downgrade, quit gate) and writes desktop-acceptance.json (schema
+      # alma-desktop-acceptance/1). Any failed gate, a non-zero runner exit
+      # (pipefail) or a report that is not ok fails THIS step -> the build job
+      # fails -> sign, release-draft and release-stable are skipped and the
+      # published Release stays as it was. No --live here: the live probe
+      # compares against the already-published feed, it must not gate a build.
+      - name: Native update acceptance · desktop runner on the materialized tree (Windows)
+        run: |
+          set -euo pipefail
+          report="$GITHUB_WORKSPACE/desktop-acceptance.json"
+          log="$GITHUB_WORKSPACE/desktop-acceptance.log"
+          node .github/onebot/desktop-acceptance/runner.mjs \
+            --repo . --tree-dir onebot-tree --reuse-tree \
+            --json "$report" 2>&1 | tee "$log"
+          node - "$report" <<'NODE'
+          const fs = require('fs');
+          const r = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+          if (r.schema !== 'alma-desktop-acceptance/1' || r.ok !== true) {
+            console.error('desktop-acceptance: report is not ok');
+            process.exit(1);
+          }
+          const gates = r.gates || [];
+          for (const id of ['nupdate-fork', 'nupdate-accept', 'app-accept', 'app-button']) {
+            const g = gates.find((x) => x.id === id);
+            if (!g || g.ok !== true) {
+              console.error(`desktop-acceptance: gate ${id} missing or not green`);
+              process.exit(1);
+            }
+          }
+          if (gates.some((x) => x.ok !== true)) {
+            console.error('desktop-acceptance: a gate is not green');
+            process.exit(1);
+          }
+          console.log('desktop-acceptance gates: ' + gates.map((x) => `${x.id}=${x.ok ? 'ok' : 'fail'}`).join(', '));
+          NODE
+
       - name: Name the candidate
         id: meta
         shell: bash
@@ -1847,6 +1894,12 @@ jobs:
     needs: [preflight, upstream, dedup, verify, build, sign, release-draft, release-stable]
     if: always()
     runs-on: ubuntu-latest
+    # Read-only: contents for nothing but the run itself, actions: read only so
+    # the failure summary can name the first failed step from the jobs API
+    # (step names and links only — never log text).
+    permissions:
+      contents: read
+      actions: read
     steps:
       - name: Write the run summary
         shell: bash
@@ -1866,6 +1919,9 @@ jobs:
           SCHEDULE: ${{ github.event.schedule }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
           HEAD_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           RESULT_VERIFY: ${{ needs.verify.result }}
           RESULT_BUILD: ${{ needs.build.result }}
           RESULT_SIGN: ${{ needs.sign.result }}
@@ -1943,6 +1999,91 @@ jobs:
               add_fail release-stable "$RESULT_STABLE"
             fi
 
+            # Failure summary: failed stage (first in workflow order), the FIRST
+            # failed step of that job (from the jobs API: step names and links
+            # only — never log text, never environment values), the version and
+            # the run/job links. API failure degrades to "unknown", no logs.
+            failed_stage=""
+            first_failed_step=""
+            failed_job_url=""
+            if [ -n "$blocked" ]; then
+              first_blocked="${blocked# }"
+              failed_stage="${first_blocked%%(*}"
+              tmpj="$(mktemp -d)"
+              if GH_TOKEN="${GH_TOKEN:-}" gh api "repos/${GH_REPO}/actions/runs/${GITHUB_RUN_ID:-0}/jobs?per_page=100&filter=latest" > "$tmpj/jobs.json" 2>/dev/null; then
+                while IFS='=' read -r fk fv; do
+                  k="${fk%$'\r'}"
+                  v="${fv%$'\r'}"
+                  case "$k" in
+                    step) first_failed_step="$v" ;;
+                    url) failed_job_url="$v" ;;
+                  esac
+                done < <(python3 - "$tmpj/jobs.json" "$failed_stage" <<'PY'
+          import json, sys
+          try:
+              sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+          except Exception:
+              pass
+          prefixes = [
+              ("preflight", "preflight"),
+              ("resolve official baseline", "upstream"),
+              ("dedup", "dedup"),
+              ("patch source check", "verify"),
+              ("windows build", "build"),
+              ("sign the update asset", "sign"),
+              ("draft release", "release-draft"),
+              ("publish stable release", "release-stable"),
+          ]
+          order = [s for _, s in prefixes]
+          bad_conclusions = ("failure", "timed_out", "cancelled", "startup_failure", "action_required")
+          def clean(s):
+              s = str(s or "")
+              for ch in ("\t", "\r", "\n"):
+                  s = s.replace(ch, " ")
+              s = s.replace("`", "'").replace("|", "/").replace("=", " ")
+              return s[:160]
+          stage = sys.argv[2] if len(sys.argv) > 2 else ""
+          def stage_of(j):
+              nm = str(j.get("name") or "").lower()
+              for pre, st in prefixes:
+                  if nm.startswith(pre):
+                      return st
+              return ""
+          try:
+              data = json.load(open(sys.argv[1], encoding="utf-8"))
+              jobs = data.get("jobs") or []
+              bad = [j for j in jobs if str(j.get("conclusion") or "") in bad_conclusions]
+              bad.sort(key=lambda j: order.index(stage_of(j)) if stage_of(j) in order else 99)
+              pick = None
+              for j in bad:
+                  if stage_of(j) == stage:
+                      pick = j
+                      break
+              if pick is None and bad:
+                  pick = bad[0]
+              if pick is None:
+                  print("step=unknown (no failed job in the jobs API response)")
+                  print("url=")
+              else:
+                  steps = sorted(pick.get("steps") or [], key=lambda s: s.get("number") or 0)
+                  step = ""
+                  for s in steps:
+                      if str(s.get("conclusion") or "") in bad_conclusions:
+                          step = clean(s.get("name"))
+                          break
+                  print("step=" + (step or "unknown (job has no step-level failure)"))
+                  print("url=" + clean(pick.get("html_url") or ""))
+          except Exception:
+              print("step=unknown (jobs API response could not be parsed)")
+              print("url=")
+          PY
+                )
+              else
+                first_failed_step="unknown (jobs API lookup failed)"
+              fi
+              rm -rf "$tmpj"
+            fi
+
             if [ -n "$blocked" ]; then
               echo "### BLOCKED — nothing was published by this run"
               echo ""
@@ -1950,6 +2091,18 @@ jobs:
               echo "- downstream stages were skipped because they need the failed stage"
               echo "- nothing was uploaded, signed, drafted or published beyond the stages that succeeded above; the previously published Release stays the latest"
               echo "- open the failed job's log above, fix the cause, re-run (a failed run is never skipped by dedup)"
+              echo ""
+              echo "### Failure summary"
+              echo ""
+              echo "| item | value |"
+              echo "|---|---|"
+              echo "| failed stage | \`${failed_stage:-unknown}\` |"
+              echo "| first failed step | \`${first_failed_step:-unknown}\` |"
+              echo "| version | \`${PATCH_VERSION:-${EXPECTED_VERSION:-n/a}}\` |"
+              echo "| run link | ${RUN_URL:-n/a} |"
+              echo "| failed job link | ${failed_job_url:-n/a} |"
+              echo ""
+              echo "- step names and links only: no log excerpts or environment values are included here"
             elif [ "${DEDUP_SKIP:-false}" = "true" ]; then
               echo "### SKIPPED by dedup — this version is already built and published"
               echo ""
@@ -2057,8 +2210,13 @@ jobs:
           EV_HEAD="${HEAD_SHA:-}" EV_TAG="${UPSTREAM_TAG:-}" EV_SHA="${UPSTREAM_COMMIT:-}" \
           EV_VERSION="$version" EV_CHANNEL="${CHANNEL:-}" \
           EV_SLOT_DECISION="${SLOT_DECISION:-}" EV_SLOT="${SLOT:-}" EV_PRIMARY_RUN="${PRIMARY_RUN:-}" \
+          EV_FAILED_STAGE="${failed_stage:-}" EV_FAILED_STEP="${first_failed_step:-}" EV_RUN_URL="${RUN_URL:-}" \
           python3 - <<'PY'
-          import json, os
+          import json, os, sys
+          try:
+              sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+          except Exception:
+              pass
           e = os.environ
           try:
               attempt = int(e.get("EV_RUN_ATTEMPT", "1") or "1")
@@ -2078,12 +2236,21 @@ jobs:
               "slotDecision": e.get("EV_SLOT_DECISION", ""),
               "slotUtc": e.get("EV_SLOT", ""),
               "primaryRun": e.get("EV_PRIMARY_RUN", ""),
+              "failedStage": e.get("EV_FAILED_STAGE", ""),
+              "failedStep": e.get("EV_FAILED_STEP", ""),
+              "runUrl": e.get("EV_RUN_URL", ""),
           }
           text = json.dumps(ev, ensure_ascii=False, separators=(",", ":"))
           with open("release-evidence/evidence.json", "w", encoding="utf-8", newline="\n") as fh:
               fh.write(text + "\n")
           print("ONEBOT_RELEASE_EVIDENCE " + text)
           PY
+          # Failure annotation: stage / first failed step / version / link only
+          # (workflow-command escaping; never log text or environment values).
+          if [ -n "${failed_stage:-}" ]; then
+            ann() { printf '%s' "$1" | sed -e 's/%/%25/g' -e 's/\r/%0D/g' | tr '\n' ' ' ; }
+            echo "::error title=failure summary::stage=$(ann "$failed_stage") step=$(ann "${first_failed_step:-unknown}") version=$(ann "${version:-n/a}") $(ann "${RUN_URL:-}")"
+          fi
           {
             echo ""
             echo "### Release evidence (machine-readable)"

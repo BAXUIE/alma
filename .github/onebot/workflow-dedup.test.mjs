@@ -967,11 +967,33 @@ test('catch-up: a missed slot that is already published is still deduped (legit 
 // ---------------------------------------------------------------------------
 const SUMMARY_SCRIPT = extractStepRun('Write the run summary');
 
-function runSummary(overrides = {}) {
+const SUMMARY_FAKE_GH = `#!/usr/bin/env bash
+set -u
+if [ -f "$SUMMARY_CASE/fail-jobs" ]; then echo "gh: simulated jobs API failure" >&2; exit 1; fi
+cat "$SUMMARY_CASE/jobs.json" 2>/dev/null || echo '{"jobs":[]}'
+`;
+
+function summaryJob(name, conclusion, steps = [], htmlUrl = '') {
+  return {
+    id: 1,
+    name,
+    conclusion,
+    html_url: htmlUrl,
+    steps: steps.map(([sname, sconcl], i) => ({ number: i + 1, name: sname, case: 'completed', conclusion: sconcl, logs: 'TOPSECRET_LOG_TEXT' })),
+  };
+}
+
+function runSummary(overrides = {}, { jobs = { total_count: 0, jobs: [] }, failJobs = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wf-sum-'));
   fs.writeFileSync(path.join(dir, 'summary.sh'), SUMMARY_SCRIPT + '\n', 'utf8');
+  fs.mkdirSync(path.join(dir, 'bin'));
+  fs.writeFileSync(path.join(dir, 'bin', 'gh'), SUMMARY_FAKE_GH.replace(/\r\n/g, '\n'), { mode: 0o755 });
+  fs.writeFileSync(path.join(dir, 'jobs.json'), JSON.stringify(jobs), 'utf8');
+  if (failJobs) fs.writeFileSync(path.join(dir, 'fail-jobs'), '1');
+  fs.writeFileSync(path.join(dir, 'case.sh'), '#!/usr/bin/env bash\nexport PATH="$PWD/bin:$PATH"\nbash ./summary.sh\n', 'utf8');
   const env = {
     ...process.env,
+    SUMMARY_CASE: dir.replace(/\\/g, '/'),
     EVENT_NAME: 'schedule',
     TRIGGER: 'schedule',
     RESULT_PREFLIGHT: 'success',
@@ -987,6 +1009,9 @@ function runSummary(overrides = {}) {
     SCHEDULE: '',
     RUN_ATTEMPT: '1',
     HEAD_SHA: FORK_SHA,
+    GH_TOKEN: 'test-token',
+    GH_REPO: REPO,
+    RUN_URL: 'https://github.com/BAXUIE/alma/actions/runs/424242',
     RESULT_VERIFY: 'success',
     RESULT_BUILD: 'success',
     RESULT_SIGN: 'success',
@@ -1005,7 +1030,7 @@ function runSummary(overrides = {}) {
     ...overrides,
   };
   fs.writeFileSync(env.GITHUB_STEP_SUMMARY, '', 'utf8');
-  const p = spawnSync(bashExe(), ['summary.sh'], { cwd: dir, env, encoding: 'utf8', timeout: 60000 });
+  const p = spawnSync(bashExe(), ['case.sh'], { cwd: dir, env, encoding: 'utf8', timeout: 60000 });
   const summary = fs.existsSync(env.GITHUB_STEP_SUMMARY) ? fs.readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8') : '';
   const evPath = path.join(dir, 'release-evidence', 'evidence.json');
   const raw = fs.existsSync(evPath) ? fs.readFileSync(evPath, 'utf8') : '';
@@ -1138,4 +1163,280 @@ test('summary evidence: same-version already published counts as dedup', () => {
   const ev = JSON.parse(r.raw);
   assert.equal(ev.decision, 'dedup');
   assert.match(ev.reason, /already published/);
+});
+
+// ---------------------------------------------------------------------------
+// Failure summary: failed stage, FIRST failed step (jobs API), version, links
+// — step names and links only, never log text or environment values.
+// ---------------------------------------------------------------------------
+
+const BLOCKED_BUILD = {
+  RESULT_BUILD: 'failure',
+  RESULT_SIGN: 'skipped',
+  RESULT_STABLE: 'skipped',
+  SIGNED: 'false',
+  PATCH_VERSION: '',
+  EXPECTED_VERSION: '0.4.3124-onebot.6',
+};
+
+function buildJobsFixture(over = {}) {
+  return {
+    jobs: [
+      summaryJob('Preflight · trigger + inputs + publish boundary', 'success', [['Guard the trigger, inputs and publish boundary', 'success']]),
+      summaryJob('Resolve official baseline · pin one commit', 'success', [['Read-only tag probe (git ls-remote --tags)', 'success']]),
+      summaryJob('Dedup · skip a scheduled run with a valid existing candidate', 'success', [['Look for a reusable candidate', 'success']]),
+      summaryJob('Patch source check + OneBot compat gate', 'success', [['补丁源校验 · apply the pinned OneBot patch series to the baseline', 'success']]),
+      summaryJob('Windows build · candidate bundle', 'failure', [
+        ['Check out the fork', 'success'],
+        ['补丁源校验 · rebuild the verified tree', 'success'],
+        ['Regression gate · nupdate TestFork* series (Windows)', 'success'],
+        ['Native update acceptance · desktop runner on the materialized tree (Windows)', 'failure'],
+        ['Name the candidate', 'skipped'],
+      ], 'https://github.com/BAXUIE/alma/actions/runs/424242/job/777'),
+      summaryJob('Sign the update asset · Ed25519 (protected)', 'skipped', []),
+      ...(over.extraJobs ?? []),
+    ],
+  };
+}
+
+test('failure summary: stage, FIRST failed step, version and links — no log text', () => {
+  const r = runSummary(BLOCKED_BUILD, { jobs: buildJobsFixture() });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.summary, /\| failed stage \| `build` \|/);
+  assert.match(r.summary, /\| first failed step \| `Native update acceptance · desktop runner on the materialized tree \(Windows\)` \|/);
+  assert.match(r.summary, /\| version \| `0\.4\.3124-onebot\.6` \|/);
+  assert.match(r.summary, /\| run link \| https:\/\/github\.com\/BAXUIE\/alma\/actions\/runs\/424242 \|/);
+  assert.match(r.summary, /\| failed job link \| https:\/\/github\.com\/BAXUIE\/alma\/actions\/runs\/424242\/job\/777 \|/);
+  assert.match(r.summary, /no log excerpts or environment values are included here/);
+  const ev = JSON.parse(r.raw);
+  assert.equal(ev.decision, 'blocked');
+  assert.equal(ev.failedStage, 'build');
+  assert.match(ev.failedStep, /Native update acceptance/);
+  assert.equal(ev.runUrl, 'https://github.com/BAXUIE/alma/actions/runs/424242');
+  assert.match(r.stdout, /::error title=failure summary::stage=build step=Native update acceptance/);
+  // no leaked log text from the jobs payload anywhere
+  assert.ok(!r.summary.includes('TOPSECRET_LOG_TEXT'), 'summary must not contain log text');
+  assert.ok(!r.raw.includes('TOPSECRET_LOG_TEXT'), 'evidence must not contain log text');
+  assert.ok(!r.stdout.includes('TOPSECRET_LOG_TEXT'), 'stdout must not contain log text');
+});
+
+test('failure summary: picks the earliest failed stage in workflow order, not the API order', () => {
+  const jobs = buildJobsFixture({
+    extraJobs: [
+      summaryJob('Sign the update asset · Ed25519 (protected)', 'failure', [['Sign the zip', 'failure']]),
+    ],
+  });
+  jobs.jobs.unshift(summaryJob('Patch source check + OneBot compat gate', 'failure', [
+    ['Workflow self-test · scheduled dedup branches + YAML wiring', 'success'],
+    ['OneBot compat gate · full internal/onebot Go suite (all tests)', 'failure'],
+    ['Record the verified tree', 'skipped'],
+  ], 'https://github.com/BAXUIE/alma/actions/runs/424242/job/555'));
+  const r = runSummary({
+    RESULT_VERIFY: 'failure',
+    RESULT_BUILD: 'skipped',
+    RESULT_SIGN: 'skipped',
+    RESULT_STABLE: 'skipped',
+    SIGNED: 'false',
+    PATCH_VERSION: '',
+    EXPECTED_VERSION: '0.4.3124-onebot.6',
+  }, { jobs });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.summary, /\| failed stage \| `verify` \|/);
+  assert.match(r.summary, /\| first failed step \| `OneBot compat gate · full internal\/onebot Go suite \(all tests\)` \|/);
+  assert.match(r.summary, /job\/555/);
+  const ev = JSON.parse(r.raw);
+  assert.equal(ev.failedStage, 'verify');
+  assert.match(ev.failedStep, /full internal\/onebot Go suite/);
+});
+
+test('failure summary: jobs API error degrades to unknown, still blocked, no logs', () => {
+  const r = runSummary(BLOCKED_BUILD, { failJobs: true });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.summary, /\| failed stage \| `build` \|/);
+  assert.match(r.summary, /\| first failed step \| `unknown \(jobs API lookup failed\)` \|/);
+  assert.match(r.summary, /\| version \| `0\.4\.3124-onebot\.6` \|/);
+  const ev = JSON.parse(r.raw);
+  assert.equal(ev.decision, 'blocked');
+  assert.equal(ev.failedStage, 'build');
+  assert.match(ev.failedStep, /jobs API lookup failed/);
+});
+
+test('failure summary: step names are markdown-safe; extra payload fields never reach the summary', () => {
+  const jobs = { jobs: [
+    summaryJob('Windows build · candidate bundle', 'failure', [
+      ['Gate `one` | two = three', 'failure'],
+    ], 'https://github.com/BAXUIE/alma/actions/runs/424242/job/888'),
+  ] };
+  const r = runSummary(BLOCKED_BUILD, { jobs });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.summary, /\| first failed step \| `Gate 'one' \/ two   three` \|/);
+  assert.ok(!r.summary.includes('TOPSECRET_LOG_TEXT'));
+});
+
+test('failure summary: skipped / dedup / active runs have no failure summary', () => {
+  for (const over of [
+    { DEDUP_SKIP: 'true', DEDUP_REASON: 'x', RESULT_VERIFY: 'skipped', RESULT_BUILD: 'skipped', RESULT_SIGN: 'skipped', RESULT_STABLE: 'skipped', PATCH_VERSION: '', EXPECTED_VERSION: '0.4.3124-onebot.6' },
+    { SCHEDULE: BACKUP_A, SLOT_DECISION: 'skip_active', SLOT: SLOT_A, PRIMARY_RUN: '7001', DEDUP_SKIP: 'true', DEDUP_REASON: 'active', RESULT_VERIFY: 'skipped', RESULT_BUILD: 'skipped', RESULT_SIGN: 'skipped', RESULT_STABLE: 'skipped', PATCH_VERSION: '', EXPECTED_VERSION: '0.4.3124-onebot.6' },
+  ]) {
+    const r = runSummary(over);
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(!r.summary.includes('### Failure summary'), 'no failure summary for a skip');
+    const ev = JSON.parse(r.raw);
+    assert.equal(ev.failedStage, '');
+    assert.equal(ev.failedStep, '');
+    assert.notEqual(ev.decision, 'blocked');
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Contract regression against #70's acceptance side (release-accept.mjs):
+// evidence the release workflow REALLY generated (the summary step's own
+// evidence.json) is fed to the acceptance's validateEvidence().
+// ---------------------------------------------------------------------------
+const RELEASE_ACCEPT = path.join(repoRoot, '.github', 'onebot', 'release-accept.mjs');
+
+function validateEvidenceWithAcceptance(raw, { runId = 424242, runAttempt = 1, headSha = FORK_SHA } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wf-acc-'));
+  const file = path.join(dir, 'evidence.json');
+  fs.writeFileSync(file, raw, 'utf8');
+  const p = spawnSync(process.execPath, [RELEASE_ACCEPT, '--validate-evidence', file,
+    '--run', String(runId), '--run-attempt', String(runAttempt), '--head-sha', headSha], { encoding: 'utf8', timeout: 60000 });
+  fs.rmSync(dir, { recursive: true, force: true });
+  let json = null;
+  try {
+    json = JSON.parse((p.stdout || '').trim().split(/\r?\n/).pop());
+  } catch { /* leave null */ }
+  return { status: p.status, json, stdout: p.stdout || '', stderr: p.stderr || '' };
+}
+
+test('contract: evidence from every release state validates on the acceptance side; non-publish never reports published', () => {
+  const cases = [
+    ['published', {}],
+    ['dedup', { DEDUP_SKIP: 'true', DEDUP_REASON: 'input-equivalent published release v0.4.3124-onebot.6', RESULT_VERIFY: 'skipped', RESULT_BUILD: 'skipped', RESULT_SIGN: 'skipped', RESULT_STABLE: 'skipped', PATCH_VERSION: '', EXPECTED_VERSION: '0.4.3124-onebot.6' }],
+    ['candidate', { EVENT_NAME: 'workflow_dispatch', TRIGGER: 'manual', CHANNEL: 'candidate', RESULT_SIGN: 'skipped', RESULT_STABLE: 'skipped', SIGNED: 'false' }],
+    ['draft', { EVENT_NAME: 'workflow_dispatch', TRIGGER: 'manual', CHANNEL: 'draft', RESULT_DRAFT: 'success', RESULT_STABLE: 'skipped' }],
+    ['active', { SCHEDULE: BACKUP_A, SLOT_DECISION: 'skip_active', SLOT: SLOT_A, PRIMARY_RUN: '7001', DEDUP_SKIP: 'true', DEDUP_REASON: 'active', RESULT_VERIFY: 'skipped', RESULT_BUILD: 'skipped', RESULT_SIGN: 'skipped', RESULT_STABLE: 'skipped', PATCH_VERSION: '', EXPECTED_VERSION: '0.4.3124-onebot.6' }],
+  ];
+  for (const [decision, over] of cases) {
+    const r = runSummary(over);
+    assert.equal(r.status, 0, r.stderr);
+    const ev = JSON.parse(r.raw);
+    assert.equal(ev.decision, decision);
+    if (decision !== 'published') assert.notEqual(ev.decision, 'published', `${decision} must not report published`);
+    const v = validateEvidenceWithAcceptance(r.raw);
+    assert.equal(v.status, 0, `${decision}: ${v.stdout}${v.stderr}`);
+    assert.ok(v.json && v.json.valid === true, `${decision}: ${JSON.stringify(v.json)}`);
+  }
+  // A non-publish evidence relabelled as published is refused by the acceptance.
+  const cand = runSummary(cases[2][1]);
+  const tampered = JSON.parse(cand.raw);
+  tampered.decision = 'published';
+  const tv = validateEvidenceWithAcceptance(JSON.stringify(tampered));
+  assert.equal(tv.status, 1);
+  assert.ok(tv.json.problems.some((p) => /decision published belongs to channel stable, evidence says channel "candidate"/.test(p)), JSON.stringify(tv.json));
+});
+
+test('contract: acceptance refuses evidence from another run, attempt or head sha', () => {
+  const r = runSummary();
+  const base = validateEvidenceWithAcceptance(r.raw);
+  assert.equal(base.status, 0, base.stdout + base.stderr);
+  const otherRun = validateEvidenceWithAcceptance(r.raw, { runId: 5555 });
+  assert.equal(otherRun.status, 1);
+  assert.ok(otherRun.json.problems.some((p) => /runId is "424242", expected this run 5555/.test(p)), JSON.stringify(otherRun.json));
+  const otherAttempt = validateEvidenceWithAcceptance(r.raw, { runAttempt: 2 });
+  assert.equal(otherAttempt.status, 1);
+  assert.ok(otherAttempt.json.problems.some((p) => /runAttempt is 1, expected this attempt 2/.test(p)), JSON.stringify(otherAttempt.json));
+  const otherHead = validateEvidenceWithAcceptance(r.raw, { headSha: OTHER_SHA });
+  assert.equal(otherHead.status, 1);
+  assert.ok(otherHead.json.problems.some((p) => /headSha .* is not this run head/.test(p)), JSON.stringify(otherHead.json));
+  // malformed / non-object evidence is refused, not crashed
+  const bad = validateEvidenceWithAcceptance('[]');
+  assert.equal(bad.status, 1);
+  assert.ok(bad.json.problems.length > 0);
+});
+
+// ---------------------------------------------------------------------------
+// Integration wiring: desktop acceptance on the Windows build tree before
+// signing; no write-scope expansion; signing isolation and manual path intact.
+// ---------------------------------------------------------------------------
+test('wiring: native update acceptance runs on the materialized Windows build tree before sign', () => {
+  const build = jobBlock('build');
+  const iRebuild = build.indexOf('补丁源校验 · rebuild the verified tree');
+  const iAccept = build.indexOf('Native update acceptance · desktop runner on the materialized tree (Windows)');
+  const iName = build.indexOf('Name the candidate');
+  assert.ok(iRebuild >= 0, 'tree rebuild step missing');
+  assert.ok(iAccept > iRebuild, 'acceptance must come after the tree is materialized');
+  assert.ok(iName > iAccept, 'acceptance must run before naming/building/packaging the candidate');
+  const step = extractStepRun('Native update acceptance · desktop runner on the materialized tree (Windows)');
+  assert.match(step, /set -euo pipefail/);
+  assert.match(step, /node \.github\/onebot\/desktop-acceptance\/runner\.mjs \\\n\s+--repo \. --tree-dir onebot-tree --reuse-tree/);
+  assert.match(step, /alma-desktop-acceptance\/1/);
+  for (const id of ['nupdate-fork', 'nupdate-accept', 'app-accept', 'app-button']) {
+    assert.ok(step.includes(`'${id}'`), `acceptance report check must require gate ${id}`);
+  }
+  assert.doesNotMatch(step, /--live/, 'the live probe must not gate a build');
+  assert.doesNotMatch(build, /continue-on-error:\s*true/, 'acceptance failure must fail the build job');
+  assert.match(jobBlock('sign'), /needs: \[preflight, upstream, verify, build\]/);
+  assert.ok(fs.existsSync(path.join(repoRoot, '.github/onebot/desktop-acceptance/runner.mjs')));
+  assert.ok(fs.existsSync(path.join(repoRoot, '.github/onebot/desktop-acceptance/runner.test.mjs')));
+});
+
+test('wiring: no write-scope expansion; signing isolation and manual path unchanged', () => {
+  // Write scopes: only the two clean release jobs.
+  assert.equal([...wfText.matchAll(/^\s+contents:\s*write\s*$/gm)].length, 2);
+  assert.doesNotMatch(wfText, /^\s+actions:\s*write\s*$/m);
+  const top = wfText.match(/^permissions:\n((?:  .*\n)+)/m)[1];
+  assert.match(top, /contents: read/);
+  assert.doesNotMatch(top, /write/);
+  const readJobs = [...wfText.matchAll(/^\s+actions:\s*read\s*$/gm)].length;
+  assert.equal(readJobs, 2, 'actions: read only on dedup and summary');
+  const summaryBlk = jobBlock('summary');
+  assert.match(summaryBlk, /permissions:\s*\n\s+contents: read\s*\n\s+actions: read/);
+  assert.doesNotMatch(summaryBlk, /:\s*write/);
+  // Signing isolation unchanged.
+  assert.equal([...wfText.matchAll(/^\s+environment: onebot-release-signing\s*$/gm)].length, 1);
+  assert.equal([...wfText.matchAll(/secrets\.ALMA_UPDATE_SIGNING_KEY/g)].length, 1);
+  const sign = jobBlock('sign');
+  assert.match(sign, /github\.repository == 'BAXUIE\/alma'/);
+  assert.match(sign, /github\.ref == format\('refs\/heads\/\{0\}', github\.event\.repository\.default_branch\)/);
+  assert.match(sign, /needs: \[preflight, upstream, verify, build\]/);
+  // Manual path unchanged.
+  const onBlock = wfText.match(/^on:\n([\s\S]*?)^permissions:/m)[1];
+  assert.match(onBlock, /workflow_dispatch:/);
+  assert.match(onBlock, /default: v0\.4\.3123/);
+  assert.match(onBlock, /default: candidate/);
+  assert.match(extractStepRun('Guard the trigger, inputs and publish boundary'), /workflow_dispatch\) ;;/);
+  // Schedule crons: the two primaries + the two staggered catch-up checks only.
+  assert.deepEqual([...onBlock.matchAll(/- cron: '([^']+)'/g)].map((m) => m[1]),
+    ['17 22 * * *', '17 10 * * *', '47 22 * * *', '47 10 * * *']);
+  // Primary and catch-up schedule runs share ONE concurrency group (no cron in
+  // the key): they serialise, they never build concurrently.
+  assert.match(wfText, /group: onebot-candidate-\$\{\{ github\.repository \}\}-\$\{\{ github\.event_name \}\}-\$\{\{ inputs\.upstreamRef \|\| 'latest' \}\}-\$\{\{ inputs\.releaseChannel \|\| 'candidate' \}\}/);
+  assert.doesNotMatch(wfText.match(/^concurrency:\n(?:  .*\n)+/m)[0], /github\.event\.schedule/);
+});
+
+test('catch-up: runs outside the slot window are ignored (no cross-day / cross-slot misjudge)', () => {
+  const nextDayPrimary = runDedup({
+    schedule: BACKUP_A,
+    slotNow: '2026-12-28T00:20:00Z',
+    slotRuns: [{ id: '7020', status: 'completed', conclusion: 'success', created_at: '2026-12-28T10:17:05Z' }],
+  });
+  assert.equal(nextDayPrimary.status, 0, nextDayPrimary.stderr);
+  assert.equal(nextDayPrimary.out.slot, '2026-12-27T22:17:00Z');
+  assert.equal(nextDayPrimary.out.slot_decision, 'catchup_missed');
+  assert.equal(nextDayPrimary.out.skip, 'false');
+  const preWindow = runDedup({
+    schedule: BACKUP_A,
+    slotNow: SLOT_NOW_A,
+    slotRuns: [{ id: '7021', status: 'completed', conclusion: 'success', created_at: '2026-12-27T10:17:05Z' }],
+  });
+  assert.equal(preWindow.status, 0, preWindow.stderr);
+  assert.equal(preWindow.out.slot_decision, 'catchup_missed');
+  // in-window primary (created at the slot time) still counts as succeeded
+  const inWindow = runDedup({
+    schedule: BACKUP_A,
+    slotNow: '2026-12-28T00:20:00Z',
+    slotRuns: [{ id: '7022', status: 'completed', conclusion: 'success', created_at: '2026-12-27T22:17:30Z' }],
+  });
+  assert.equal(inWindow.out.slot_decision, 'skip_succeeded');
 });

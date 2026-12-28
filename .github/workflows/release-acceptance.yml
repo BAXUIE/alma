@@ -1,0 +1,167 @@
+name: OneBot fork · post-release acceptance
+
+# Independent, READ-ONLY acceptance of what the publishing workflow
+# (onebot-release.yml) just published — "did THIS run publish the signed
+# release it was supposed to publish, and does the public latest feed serve
+# exactly those bytes?".
+#
+# Triggers
+#   * workflow_run: runs after "OneBot fork · candidate build" completes.
+#   * workflow_dispatch: re-verify one already-completed run by id, read-only
+#     (for manual acceptance and for testing this workflow without publishing).
+#
+# Trust boundary (enforced twice: job `if` and the script's guard on the run
+# object fetched from the API)
+#   * this repository only: repository and head_repository == BAXUIE/alma,
+#   * the publishing workflow only: .github/workflows/onebot-release.yml,
+#   * the trusted default branch only: onebot/v1, and the run head must still
+#     be an ancestor of (or equal to) the default branch,
+#   * only schedule / workflow_dispatch runs that are completed,
+#   * a workflow_dispatch re-check itself must be started from the default
+#     branch.
+#
+# What it does (all read-only)
+#   1. classifies the run conclusion: failure / cancelled / skipped / success;
+#      failure and cancelled are a red light naming the failed jobs;
+#   2. requires and strictly validates the run's own evidence artifact
+#      release-evidence-<run_id>-<run_attempt> (evidence.json, schemaVersion=1,
+#      runId string, runAttempt number, headSha, upstreamTag, upstreamSha,
+#      version without v, channel, decision published|dedup|candidate|draft|
+#      active, reason) — MISSING evidence is refused (red light);
+#   3. pins the expected version and upstream to THIS run (evidence + release
+#      target commitish == run head + release notes' "Built on official
+#      upstream `<tag>` (`<sha>`)" re-checked with git ls-remote + the series
+#      manifest at the run head) — never "whatever /releases/latest says";
+#   4. fetches the public latest feed over HTTPS: /releases/latest/download/
+#      latest.yml must 302 to /releases/download/v<version>/latest.yml (no
+#      downgrade), the bytes must equal the release's SHA256SUMS.txt;
+#   5. downloads the ZIP the feed names (same redirect rules): length == feed
+#      size, SHA-256 == SHA256SUMS.txt, SHA-512 == feed sha512, and the feed's
+#      Ed25519 signature must verify with the TRUSTED repository variable
+#      ALMA_UPDATE_PUBKEY (never the public key shipped inside the package);
+#   6. opens the ZIP as data only (nothing is executed): one top-level Alma/
+#      directory, required app files, app-update.yml naming this feed and the
+#      trusted key, alma-server/VERSION + server.mjs carrying the expected
+#      version, the OneBot markers, the -onebot.N version suffix;
+#   7. confirms /releases/latest is this run's release (tag v<version>, not
+#      draft, not prerelease, exactly the three expected assets).
+#   decision=candidate|draft|active: nothing was published -> SKIPPED (green).
+#   decision=dedup: latest must still serve that version -> SKIPPED (green).
+#
+# Permissions: contents: read, actions: read. No secrets, no write token, no
+# signing key, nothing is built, signed, published or installed.
+on:
+  workflow_run:
+    workflows: ["OneBot fork · candidate build"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      runId:
+        description: >-
+          Id of a completed run of "OneBot fork · candidate build" in this
+          repository, on the default branch, to re-verify read-only.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: release-acceptance-${{ github.event.workflow_run.id || inputs.runId }}
+  cancel-in-progress: false
+
+jobs:
+  accept:
+    name: Accept the published release · read-only
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    if: >-
+      github.repository == 'BAXUIE/alma' &&
+      ((github.event_name == 'workflow_run' &&
+        github.event.workflow_run.head_repository.full_name == 'BAXUIE/alma' &&
+        github.event.workflow_run.head_branch == github.event.repository.default_branch &&
+        github.event.workflow_run.path == '.github/workflows/onebot-release.yml') ||
+       (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))
+    steps:
+      - name: Resolve the run id to verify
+        id: target
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          WR_ID: ${{ github.event.workflow_run.id }}
+          INPUT_ID: ${{ inputs.runId }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_run" ]; then
+            run_id="$WR_ID"
+          else
+            run_id="$INPUT_ID"
+          fi
+          case "$run_id" in
+            ''|*[!0-9]*)
+              echo "::error title=bad run id::run id is empty or not numeric: '$run_id'"
+              {
+                echo "## OneBot fork · post-release acceptance (read-only)"
+                echo ""
+                echo "**Verdict: ❌ FAILURE — no valid run id to verify.**"
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+              ;;
+          esac
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          echo "verifying run $run_id"
+
+      - name: Fetch the run payload (read-only)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ steps.target.outputs.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p verify
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" > verify/run.json
+
+      - name: Check out the acceptance script from the default branch only
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github/onebot
+          fetch-depth: 1
+          persist-credentials: false
+          path: trusted
+
+      - name: Self-test · acceptance contract, positive and negative cases
+        run: node --test trusted/.github/onebot/release-accept.test.mjs
+
+      - name: Accept · verify the public latest feed against this run's own release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ steps.target.outputs.run_id }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          ALMA_UPDATE_PUBKEY: ${{ vars.ALMA_UPDATE_PUBKEY }}
+        run: |
+          set -euo pipefail
+          node trusted/.github/onebot/release-accept.mjs \
+            --trusted verify/run.json \
+            --run "$RUN_ID" \
+            --repo "$GITHUB_REPOSITORY" \
+            --default-branch "$DEFAULT_BRANCH" \
+            --workflow .github/workflows/onebot-release.yml \
+            --work-dir verify \
+            --step-summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Guarantee a verdict line in the run summary
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f "$GITHUB_STEP_SUMMARY" ] && grep -q "Post-release acceptance" "$GITHUB_STEP_SUMMARY"; then
+            exit 0
+          fi
+          {
+            echo "## OneBot fork · post-release acceptance (read-only)"
+            echo ""
+            echo "**Verdict: ❌ FAILURE — the acceptance step did not finish (no verdict written); see the failed step log.**"
+          } >> "$GITHUB_STEP_SUMMARY"
