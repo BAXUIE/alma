@@ -66,7 +66,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import http from 'node:http';
+import https from 'node:https';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 export const SCHEMA = 'alma-release-recovery/1';
@@ -78,6 +80,9 @@ const BACKOFF_BASE_MS_DEFAULT = 1000;
 const BACKOFF_CAP_MS = 30000;
 const TIMEOUT_MS_DEFAULT = 60000;
 const UPLOAD_TIMEOUT_MS_DEFAULT = 600000;
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+const VERIFY_BACKOFF_MS_DEFAULT = 2000;
+const PUBLIC_TIMEOUT_MS_DEFAULT = 120000;
 
 // ---------------------------------------------------------------------------
 // argument parsing
@@ -169,10 +174,339 @@ export function classifyGhResult(raw) {
 }
 
 // ---------------------------------------------------------------------------
+// public verification helpers: HTTPS fetch/download, feed parsing, Ed25519
+// ---------------------------------------------------------------------------
+function sha256HexBuf(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+export function parsePublicKey(text) {
+  const t = String(text ?? '').trim();
+  if (t === '') return { ok: false, error: 'the trusted public key is empty (pass --public-key or set ALMA_UPDATE_PUBKEY)' };
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(t) || t.length % 4 !== 0) return { ok: false, error: 'the trusted public key is not base64' };
+  const raw = Buffer.from(t, 'base64');
+  if (raw.length !== 32 || raw.toString('base64') !== t) return { ok: false, error: 'the trusted public key is not a 32-byte Ed25519 key' };
+  return {
+    ok: true,
+    text: t,
+    raw,
+    keyObject: crypto.createPublicKey({ key: Buffer.concat([ED25519_SPKI_PREFIX, raw]), format: 'der', type: 'spki' }),
+  };
+}
+
+export function verifyEd25519(keyObject, digest, signatureB64) {
+  const sig = String(signatureB64 ?? '').trim();
+  if (sig === '') return 'carries no signature';
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(sig) || sig.length % 4 !== 0) return 'signature is not base64';
+  const b = Buffer.from(sig, 'base64');
+  if (b.length !== 64) return `signature is ${b.length} bytes, an Ed25519 signature is 64`;
+  if (!crypto.verify(null, digest, keyObject, b)) return 'the signature does not verify with the trusted public key';
+  return '';
+}
+
+function unquote(v) {
+  const s = String(v ?? '').trim();
+  if (s.length >= 2 && s.startsWith("'") && s.endsWith("'")) return s.slice(1, -1).replace(/''/g, "'");
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    try {
+      return JSON.parse(s);
+    } catch {
+      return s.slice(1, -1);
+    }
+  }
+  const hash = s.indexOf(' #');
+  return hash >= 0 ? s.slice(0, hash).trim() : s;
+}
+
+/** nupdate.ParseFeed subset: top-level scalars and the files: list. Throws on malformed input. */
+export function parseFeed(text) {
+  const lines = String(text).replace(/\r\n?/g, '\n').split('\n');
+  const feed = { version: '', product: '', files: [], path: '', sha512: '', releaseDate: '' };
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const t = line.trim();
+    if (t === '' || t.startsWith('#')) continue;
+    if (line[0] === ' ' || line[0] === '\t' || line[0] === '-') throw new Error(`feed line ${i + 1}: unexpected indentation`);
+    const colon = line.indexOf(':');
+    if (colon < 0) throw new Error(`feed line ${i + 1}: no key`);
+    const key = line.slice(0, colon).trim();
+    const rest = line.slice(colon + 1).trim();
+    if (key === 'files' && rest === '') {
+      let cur = null;
+      while (i + 1 < lines.length) {
+        const next = lines[i + 1];
+        const nt = next.trim();
+        if (nt === '') {
+          i += 1;
+          continue;
+        }
+        if (next[0] !== ' ' && next[0] !== '-') break;
+        i += 1;
+        let body = nt;
+        if (nt === '-' || nt.startsWith('- ')) {
+          feed.files.push({ url: '', sha512: '', size: -1, signature: '' });
+          cur = feed.files[feed.files.length - 1];
+          body = nt.slice(1).trim();
+          if (body === '') continue;
+        }
+        if (cur === null) throw new Error(`feed line ${i + 1}: files entry outside a list item`);
+        const c = body.indexOf(':');
+        if (c < 0) throw new Error(`feed line ${i + 1}: no key`);
+        const k = body.slice(0, c).trim();
+        const v = unquote(body.slice(c + 1));
+        if (k === 'url') cur.url = v;
+        else if (k === 'sha512') cur.sha512 = v;
+        else if (k === 'signature') cur.signature = v;
+        else if (k === 'size') {
+          if (!/^\d+$/.test(v)) throw new Error(`feed line ${i + 1}: bad size`);
+          cur.size = Number(v);
+        }
+      }
+      continue;
+    }
+    const v = unquote(rest);
+    if (key === 'version') feed.version = v;
+    else if (key === 'product') feed.product = v;
+    else if (key === 'path') feed.path = v;
+    else if (key === 'sha512') feed.sha512 = v;
+    else if (key === 'releaseDate') feed.releaseDate = v;
+  }
+  return feed;
+}
+
+function transportFor(url, allowLocal) {
+  const u = new URL(url);
+  if (u.protocol === 'https:') return https;
+  if (allowLocal && u.protocol === 'http:' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost')) return http;
+  throw new Error(`refusing non-HTTPS URL ${url}`);
+}
+
+function httpGetOnce(url, allowLocal, { maxBytes, timeoutMs }) {
+  const lib = transportFor(url, allowLocal);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const done = (fn, v) => {
+      if (settled) return;
+      settled = true;
+      fn(v);
+    };
+    let req;
+    try {
+      req = lib.get(url, { headers: { 'User-Agent': 'alma-release-recovery' } }, (res) => {
+        const chunks = [];
+        let n = 0;
+        res.on('data', (c) => {
+          n += c.length;
+          if (n > maxBytes) {
+            req.destroy();
+            done(reject, new Error(`response from ${url} is larger than ${maxBytes} bytes`));
+            return;
+          }
+          chunks.push(c);
+        });
+        res.on('end', () => done(resolve, { status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+        res.on('error', (e) => done(reject, e));
+      });
+    } catch (err) {
+      done(reject, err);
+      return;
+    }
+    req.setTimeout(timeoutMs, () => req.destroy(new Error(`timeout after ${timeoutMs} ms: ${url}`)));
+    req.on('error', (e) => done(reject, e));
+  });
+}
+
+async function httpGetChain(startUrl, { maxRedirects = 8, maxBytes = 4 << 20, allowLocal = false, timeoutMs = 60000 } = {}) {
+  const chain = [];
+  let url = startUrl;
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    // eslint-disable-next-line no-await-in-loop
+    const r = await httpGetOnce(url, allowLocal, { maxBytes, timeoutMs });
+    chain.push({ url, status: r.status, location: r.headers.location ?? '' });
+    if (r.status >= 300 && r.status < 400 && r.headers.location) {
+      const next = new URL(r.headers.location, url).toString();
+      if (url.startsWith('https://') && !next.startsWith('https://')) throw new Error(`redirect downgrades to a non-HTTPS URL: ${next}`);
+      url = next;
+      continue;
+    }
+    return { url, status: r.status, body: r.body, chain };
+  }
+  throw new Error(`too many redirects from ${startUrl}`);
+}
+
+async function httpDownloadToHash(startUrl, { maxRedirects = 8, allowLocal = false, timeoutMs = 600000 } = {}) {
+  const chain = [];
+  let url = startUrl;
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    const lib = transportFor(url, allowLocal);
+    // eslint-disable-next-line no-await-in-loop
+    const first = await new Promise((resolve, reject) => {
+      let req;
+      try {
+        req = lib.get(url, { headers: { 'User-Agent': 'alma-release-recovery' } }, (res) => resolve({ res, req }));
+      } catch (err) {
+        reject(err);
+        return;
+      }
+      req.setTimeout(timeoutMs, () => req.destroy(new Error(`timeout after ${timeoutMs} ms: ${url}`)));
+      req.on('error', reject);
+    });
+    const res = first.res;
+    chain.push({ url, status: res.statusCode, location: res.headers.location ?? '' });
+    if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+      res.resume();
+      const next = new URL(res.headers.location, url).toString();
+      if (url.startsWith('https://') && !next.startsWith('https://')) throw new Error(`redirect downgrades to a non-HTTPS URL: ${next}`);
+      url = next;
+      continue;
+    }
+    if (res.statusCode !== 200) {
+      res.resume();
+      return { url, status: res.statusCode, size: 0, sha256: '', sha512: '', sha512Digest: null, declared: -1, chain };
+    }
+    const declared = res.headers['content-length'] ? Number(res.headers['content-length']) : -1;
+    const h256 = crypto.createHash('sha256');
+    const h512 = crypto.createHash('sha512');
+    let size = 0;
+    // eslint-disable-next-line no-await-in-loop
+    await new Promise((resolve, reject) => {
+      res.on('data', (c) => {
+        h256.update(c);
+        h512.update(c);
+        size += c.length;
+      });
+      res.on('error', reject);
+      res.on('end', resolve);
+    });
+    const d512 = h512.digest();
+    return { url, status: 200, size, sha256: h256.digest('hex'), sha512Digest: d512, sha512: d512.toString('base64'), declared, chain };
+  }
+  throw new Error(`too many redirects from ${startUrl}`);
+}
+
+/**
+ * Verify the PUBLIC latest feed the way an installed app reads it:
+ *  - latest.yml bytes at <feedBase>/latest.yml equal the signed local file;
+ *  - the feed names this version + the single zip with the local size/sha512;
+ *  - the full zip download has the local size/sha256 and the feed's sha512;
+ *  - the feed's Ed25519 signature verifies over the zip's raw SHA-512 digest
+ *    with the trusted public key;
+ *  - SHA256SUMS.txt served at <feedBase>/SHA256SUMS.txt equals the local file.
+ * Never throws: every failure becomes a problem string.
+ */
+async function verifyPublicRelease({ feedBase, allowLocalHttp, publicKeyText, version, assets, timeoutMs = PUBLIC_TIMEOUT_MS_DEFAULT }) {
+  const checks = [];
+  const problems = [];
+  const check = (name, ok, detail) => {
+    checks.push({ name, ok: !!ok, detail: String(detail ?? '') });
+    if (!ok) problems.push(`${name}: ${detail}`);
+  };
+  const feedAsset = assets.find((a) => a.name === 'latest.yml');
+  const sumsAsset = assets.find((a) => a.name === 'SHA256SUMS.txt');
+  const zips = assets.filter((a) => a.name !== 'latest.yml' && a.name !== 'SHA256SUMS.txt');
+  if (!feedAsset) {
+    check('local latest.yml', false, 'no latest.yml among the local assets');
+    return { ok: false, checks, problems };
+  }
+  if (zips.length !== 1) {
+    check('local zip', false, `expected one zip asset, found ${zips.length}`);
+    return { ok: false, checks, problems };
+  }
+  const zip = zips[0];
+  const pk = parsePublicKey(publicKeyText);
+  if (!pk.ok) {
+    check('trusted public key', false, pk.error);
+    return { ok: false, checks, problems };
+  }
+  check('trusted public key', true, `Ed25519 sha256:${crypto.createHash('sha256').update(pk.raw).digest('hex').slice(0, 12)}`);
+
+  let feedBody = null;
+  try {
+    const fr = await httpGetChain(`${feedBase}/latest.yml`, { allowLocal: allowLocalHttp, timeoutMs });
+    feedBody = fr.body;
+    const got = sha256HexBuf(fr.body);
+    check('feed fetch', fr.status === 200 && got === feedAsset.sha256, `HTTP ${fr.status}, sha256 ${got.slice(0, 12)}${got === feedAsset.sha256 ? '' : ` != local ${feedAsset.sha256.slice(0, 12)}`}`);
+  } catch (err) {
+    check('feed fetch', false, String((err && err.message) || err));
+  }
+
+  let feed = null;
+  if (feedBody) {
+    try {
+      feed = parseFeed(feedBody.toString('utf8'));
+      check('feed parse', true, `version ${feed.version}, ${feed.files.length} file(s)`);
+      check('feed version', feed.version === version, `feed says ${JSON.stringify(feed.version)}, expected ${JSON.stringify(version)}`);
+      check('feed product', feed.product === 'alma-native-onebot', `product ${JSON.stringify(feed.product)}`);
+      if (feed.files.length !== 1) check('feed files', false, `expected exactly 1 files entry, got ${feed.files.length}`);
+      else {
+        const f0 = feed.files[0];
+        check('feed url', f0.url === zip.name, `url ${JSON.stringify(f0.url)}, expected ${JSON.stringify(zip.name)}`);
+        check('feed size', Number(f0.size) === zip.size, `size ${f0.size}, expected ${zip.size}`);
+        check('feed sha512', f0.sha512 === zip.sha512, `sha512 ${String(f0.sha512).slice(0, 12)}, expected ${zip.sha512.slice(0, 12)}`);
+      }
+    } catch (err) {
+      check('feed parse', false, String((err && err.message) || err));
+      feed = null;
+    }
+  }
+
+  try {
+    const zd = await httpDownloadToHash(`${feedBase}/${encodeURIComponent(zip.name)}`, { allowLocal: allowLocalHttp, timeoutMs });
+    check('zip download', zd.status === 200, `HTTP ${zd.status}, ${zd.size} bytes (content-length ${zd.declared})`);
+    check('zip size', zd.size === zip.size, `${zd.size} bytes, local ${zip.size}`);
+    check('zip sha256', zd.sha256 === zip.sha256, `${String(zd.sha256).slice(0, 12)}${zd.sha256 === zip.sha256 ? '' : ` != local ${zip.sha256.slice(0, 12)}`}`);
+    if (feed && feed.files.length === 1) {
+      check('zip sha512', zd.sha512 === feed.files[0].sha512, `${String(zd.sha512).slice(0, 12)}${zd.sha512 === feed.files[0].sha512 ? '' : ` != feed ${String(feed.files[0].sha512).slice(0, 12)}`}`);
+      const vs = verifyEd25519(pk.keyObject, zd.sha512Digest, feed.files[0].signature);
+      check('feed signature', vs === '', vs || 'Ed25519 over the zip raw SHA-512 digest verifies with the trusted public key');
+    }
+  } catch (err) {
+    check('zip download', false, String((err && err.message) || err));
+  }
+
+  if (sumsAsset) {
+    try {
+      const sr = await httpGetChain(`${feedBase}/SHA256SUMS.txt`, { allowLocal: allowLocalHttp, timeoutMs });
+      const got = sha256HexBuf(sr.body);
+      check('SHA256SUMS.txt', sr.status === 200 && got === sumsAsset.sha256, `HTTP ${sr.status}, sha256 ${got.slice(0, 12)}${got === sumsAsset.sha256 ? '' : ` != local ${sumsAsset.sha256.slice(0, 12)}`}`);
+    } catch (err) {
+      check('SHA256SUMS.txt', false, String((err && err.message) || err));
+    }
+  }
+
+  return { ok: problems.length === 0, checks, problems };
+}
+
+/** After a rollback: the public latest.yml must again be the previous stable's. */
+async function verifyPreviousPublicFeed({ feedBase, allowLocalHttp, verifyBackoffMs, sleep, previous }) {
+  if (!previous || !previous.latestYmlSha256) {
+    return { ok: true, detail: 'no latest.yml digest was recorded for the previous stable — API latest check only' };
+  }
+  let lastProblem = 'not attempted';
+  for (let i = 0; i <= 2; i += 1) {
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      const fr = await httpGetChain(`${feedBase}/latest.yml`, { allowLocal: allowLocalHttp, timeoutMs: 30000 });
+      const got = sha256HexBuf(fr.body);
+      if (fr.status === 200 && got === previous.latestYmlSha256) {
+        return { ok: true, detail: `public latest.yml sha256 ${got.slice(0, 12)} == previous ${previous.latestYmlSha256.slice(0, 12)}` };
+      }
+      lastProblem = `public latest.yml sha256 ${got.slice(0, 12)} != previous ${previous.latestYmlSha256.slice(0, 12)} (HTTP ${fr.status})`;
+    } catch (err) {
+      lastProblem = String((err && err.message) || err);
+    }
+    // eslint-disable-next-line no-await-in-loop
+    if (i < 2) await sleep(Math.min(verifyBackoffMs || 1, 2000));
+  }
+  return { ok: false, problems: [lastProblem] };
+}
+
+// ---------------------------------------------------------------------------
 // local assets
 // ---------------------------------------------------------------------------
 function sha256File(file) {
   const h = crypto.createHash('sha256');
+  const h512 = crypto.createHash('sha512');
   const fd = fs.openSync(file, 'r');
   const buf = Buffer.allocUnsafe(1 << 20);
   let size = 0;
@@ -181,12 +515,13 @@ function sha256File(file) {
       const n = fs.readSync(fd, buf, 0, buf.length, null);
       if (n <= 0) break;
       h.update(buf.subarray(0, n));
+      h512.update(buf.subarray(0, n));
       size += n;
     }
   } finally {
     fs.closeSync(fd);
   }
-  return { size, sha256: h.digest('hex') };
+  return { size, sha256: h.digest('hex'), sha512: h512.digest('base64') };
 }
 
 function loadAssets(assetsDir, explicit) {
@@ -200,8 +535,8 @@ function loadAssets(assetsDir, explicit) {
   files.sort();
   return files.map((name) => {
     const file = path.join(assetsDir, name);
-    const { size, sha256 } = sha256File(file);
-    return { name, file, size, sha256 };
+    const { size, sha256, sha512 } = sha256File(file);
+    return { name, file, size, sha256, sha512 };
   });
 }
 
@@ -298,7 +633,67 @@ function makeApi({ ghOverride, env, timeouts, tmpDir }) {
     return finish(runGh(['api', '--method', 'DELETE', pathname], timeouts.write));
   }
 
-  return { get, writeJson, upload, remove };
+  async function download(pathname) {
+    const r = await runGhBinaryHash({
+      ghOverride,
+      env,
+      args: ['api', '-H', 'Accept: application/octet-stream', pathname],
+      timeoutMs: timeouts.upload,
+    });
+    const c = classifyGhResult({ status: r.status, stdout: '', stderr: r.stderr, timedOut: r.timedOut, error: r.error });
+    return { ...c, size: r.size, sha256: r.sha256 };
+  }
+
+  return { get, writeJson, upload, remove, download };
+}
+
+// Binary-safe streaming `gh api ...` stdout, hashed while it is read (the
+// whole asset is never buffered): used to read a draft asset back
+// byte-for-byte and compare it with the locally verified signed file.
+function runGhBinaryHash({ ghOverride, env, args, timeoutMs }) {
+  return new Promise((resolve) => {
+    const bin = ghOverride ? process.execPath : 'gh';
+    const argv = ghOverride ? [ghOverride, ...args] : args;
+    let child;
+    try {
+      child = spawn(bin, argv, { env, windowsHide: true });
+    } catch (err) {
+      resolve({ status: null, timedOut: false, error: err, stderr: '', size: 0, sha256: '' });
+      return;
+    }
+    const h = crypto.createHash('sha256');
+    let size = 0;
+    let stderr = '';
+    let timedOut = false;
+    let settled = false;
+    let timer = null;
+    const finish = (r) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(r);
+    };
+    timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill();
+      } catch {
+        /* ignore */
+      }
+    }, timeoutMs);
+    child.stdout.on('data', (d) => {
+      h.update(d);
+      size += d.length;
+    });
+    child.stderr.on('data', (d) => {
+      if (stderr.length < 65536) stderr += d.toString('utf8');
+    });
+    child.on('error', (err) => finish({ status: null, timedOut: false, error: err, stderr, size: 0, sha256: '' }));
+    child.on('close', (code) => {
+      if (settled) return;
+      finish({ status: typeof code === 'number' ? code : null, timedOut, error: null, stderr, size, sha256: h.digest('hex') });
+    });
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -359,6 +754,12 @@ function hintsFor(kind) {
       'A version that is already published needs a reviewed change; nothing was published or changed by this attempt.',
     ];
   }
+  if (kind === 'post-verify-failed') {
+    return [
+      'The release was published but the PUBLIC latest feed did not verify after the bounded retries, so the previous latest was restored when still possible (see rollback: restored / refused / failed).',
+      'Nothing was deleted: the signed assets stay on disk; the published release still exists but is no longer latest when the rollback succeeded.',
+    ];
+  }
   if (kind === 'incomplete') {
     return [
       'The draft was not complete/verified before publish, so it was never made public.',
@@ -369,90 +770,12 @@ function hintsFor(kind) {
 }
 
 // ---------------------------------------------------------------------------
-// core: publishStableRelease
+// retry kit: bounded transient retries with backoff + write/reconcile
 // ---------------------------------------------------------------------------
-export async function publishStableRelease(opts = {}) {
-  const env = opts.env ?? process.env;
-  const secrets = [...collectSecrets(env), ...(opts.secrets || [])].filter(Boolean);
-  const log = opts.log ?? ((line) => process.stderr.write(`${line}\n`));
-  const sleep = opts.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
-  const maxRetries = Number.isInteger(opts.maxRetries) ? opts.maxRetries : MAX_RETRIES_DEFAULT;
-  const backoffBaseMs = Number.isFinite(opts.backoffBaseMs) ? opts.backoffBaseMs : BACKOFF_BASE_MS_DEFAULT;
-  const quiet = !!opts.quiet;
-  const ghOverride = opts.gh || env[GH_SEAM_ENV] || '';
-
-  const repo = String(opts.repo ?? env.GITHUB_REPOSITORY ?? '');
-  const tag = String(opts.tag ?? env.TAG ?? '');
-  const version = String(opts.version ?? env.VERSION ?? (tag.startsWith('v') ? tag.slice(1) : tag));
-  const targetSha = String(opts.targetSha ?? env.GITHUB_SHA ?? '').toLowerCase();
-  const branch = String(opts.branch ?? env.GITHUB_REF_NAME ?? DEFAULT_BRANCH);
-  const title = String(opts.title ?? `OneBot fork ${version}`);
-  const assetsDir = String(opts.assetsDir ?? 'release-assets');
-  let notesBody = '';
-  if (typeof opts.notes === 'string') notesBody = opts.notes;
-  else if (opts.notesFile) notesBody = fs.readFileSync(String(opts.notesFile), 'utf8');
-
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'onebot-recovery-'));
-  const timeouts = {
-    read: Number(opts.timeoutMs ?? TIMEOUT_MS_DEFAULT),
-    write: Number(opts.timeoutMs ?? TIMEOUT_MS_DEFAULT),
-    upload: Number(opts.uploadTimeoutMs ?? UPLOAD_TIMEOUT_MS_DEFAULT),
-  };
-
-  const trace = [];
-  const note = (stage, message, extra = {}) => {
-    const line = `[release-recovery] ${stage}: ${redact(message, secrets)}`;
-    trace.push({ stage, message: redact(message, secrets), ...extra });
-    if (!quiet) log(line);
-  };
-
-  const result = {
-    schema: SCHEMA,
-    ok: false,
-    outcome: 'failed',
-    kind: '',
-    failedAt: '',
-    repo,
-    tag,
-    version,
-    targetSha,
-    branch,
-    title,
-    attempts: [],
-    steps: trace,
-    keptAssets: [],
-    diagnostics: null,
-  };
-
-  function finish(ok, outcome, extra = {}) {
-    Object.assign(result, extra, { ok, outcome });
-    try {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    } catch { /* ignore */ }
-    return result;
-  }
-
-  // input validation (fail before any API call)
-  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) return finish(false, 'failed', { kind: 'bad-input', failedAt: 'input', diagnostics: null, message: 'repo is missing or not owner/name' });
-  if (!/^v[0-9]+\.[0-9]+\.[0-9]+.*$/.test(tag)) return finish(false, 'failed', { kind: 'bad-input', failedAt: 'input', message: `tag ${JSON.stringify(tag)} is not v-prefixed` });
-  if (tag !== `v${version}`) return finish(false, 'failed', { kind: 'bad-input', failedAt: 'input', message: `tag ${tag} does not match version ${version}` });
-  if (!/^[0-9a-f]{40}$/.test(targetSha)) return finish(false, 'failed', { kind: 'bad-input', failedAt: 'input', message: `target sha ${JSON.stringify(targetSha)} is not a 40-hex commit sha` });
-
-  let assets = [];
-  try {
-    assets = loadAssets(assetsDir, opts.assets);
-  } catch (err) {
-    return finish(false, 'failed', { kind: 'bad-input', failedAt: 'input', message: `cannot read assets dir ${assetsDir}: ${err.message}` });
-  }
-  if (!assets.length) return finish(false, 'failed', { kind: 'bad-input', failedAt: 'input', message: `no asset files in ${assetsDir}` });
-  result.keptAssets = assets.map((a) => ({ name: a.name, size: a.size, sha256: a.sha256 }));
-  note('input', `tag=${tag} target=${targetSha} assets=${assets.map((a) => `${a.name}(${a.size}B,${a.sha256.slice(0, 12)})`).join(', ')}`);
-
-  const api = makeApi({ ghOverride, env, timeouts, tmpDir });
-
+function makeRetryKit({ note, sleep, maxRetries, backoffBaseMs, attempts, secrets = [] }) {
   async function backoff(attempt, stage, reason) {
     const ms = Math.min(backoffBaseMs * 2 ** attempt, BACKOFF_CAP_MS);
-    result.attempts.push({ stage, attempt: attempt + 1, reason: redact(reason, secrets), backoffMs: ms });
+    attempts.push({ stage, attempt: attempt + 1, reason: redact(reason, secrets), backoffMs: ms });
     note(stage, `transient failure (${reason}); backoff ${ms} ms before retry ${attempt + 1}/${maxRetries}`);
     if (ms > 0) await sleep(ms);
   }
@@ -523,6 +846,234 @@ export async function publishStableRelease(opts = {}) {
     }
     return { ok: false, kind: last.kind || 'transient', status: last.status ?? null, message: last.message, exhausted: true, attempts: maxRetries + 1 };
   }
+
+  return { backoff, getWithRetry, writeAndReconcile };
+}
+
+// ---------------------------------------------------------------------------
+// rollback: restore the previous stable as latest — only when latest is STILL
+// this run's release and the previous stable is still the one snapshotted
+// before the publish.  Never deletes anything, never guesses.
+// ---------------------------------------------------------------------------
+async function restorePrevious({ api, repo, published, previous, getWithRetry, writeAndReconcile, note, verifyPreviousPublic }) {
+  const rb = { attempted: false, ok: false, outcome: 'not-attempted', reason: '', reVerified: null, restored: null };
+
+  const cur = await getWithRetry('rollback-read-latest', () => readLatest(api, repo));
+  if (!cur.ok) {
+    rb.outcome = 'failed';
+    rb.reason = `cannot read releases/latest (${cur.kind}${cur.status ? ` HTTP ${cur.status}` : ''})`;
+    return rb;
+  }
+  const lat = cur.latest;
+  if (!lat) {
+    rb.outcome = 'refused';
+    rb.reason = 'releases/latest is empty — refusing to guess what to restore';
+    return rb;
+  }
+  const isOurs = String(lat.id) === String(published.id) || lat.tag_name === published.tag;
+  if (!isOurs) {
+    if (previous && lat.tag_name === previous.tag && (previous.id == null || String(lat.id) === String(previous.id))) {
+      rb.ok = true;
+      rb.outcome = 'already-restored';
+      rb.reason = `releases/latest is already the previous stable ${previous.tag}`;
+      rb.restored = { id: lat.id, tag: lat.tag_name };
+      return rb;
+    }
+    rb.outcome = 'refused';
+    rb.reason = `releases/latest is ${lat.tag_name}#${lat.id} — neither this run's ${published.tag}#${published.id} nor the previous stable ${previous ? previous.tag : '(none)'} (concurrent change); not rolling back`;
+    return rb;
+  }
+  if (!previous || previous.id == null || !previous.tag) {
+    rb.outcome = 'refused';
+    rb.reason = 'no trusted previous stable was recorded before the publish — nothing to restore';
+    return rb;
+  }
+  if (previous.tag === published.tag) {
+    rb.outcome = 'refused';
+    rb.reason = `previous stable ${previous.tag} is the same version as the published release — nothing to roll back to`;
+    return rb;
+  }
+
+  // the previous stable must still be exactly the one snapshotted before the
+  // publish: same id/tag, published non-prerelease, same asset sizes/digests
+  const trust = await getWithRetry('rollback-trust-check', async () => {
+    const r = await api.get(`repos/${repo}/releases/${previous.id}`);
+    if (!r.ok) return r;
+    const rel = r.json;
+    if (!rel) return { ok: false, kind: 'not-found', transient: false, status: r.status, message: `previous release id ${previous.id} not found` };
+    const pr = [];
+    if (rel.tag_name !== previous.tag) pr.push(`tag is ${rel.tag_name} (was ${previous.tag})`);
+    if (rel.draft === true || rel.prerelease === true) pr.push('release is draft or prerelease');
+    if (String(rel.target_commitish || '').toLowerCase() !== String(previous.targetCommitish || '').toLowerCase() && previous.targetCommitish) {
+      pr.push(`target_commitish ${rel.target_commitish} != ${previous.targetCommitish}`);
+    }
+    for (const a of previous.assets || []) {
+      const c = (rel.assets || []).find((x) => x.name === a.name);
+      if (!c) {
+        pr.push(`${a.name} missing`);
+        continue;
+      }
+      if (Number(c.size) !== Number(a.size)) pr.push(`${a.name} size ${c.size} != ${a.size}`);
+      if (a.digest && c.digest && a.digest !== c.digest) pr.push(`${a.name} digest changed`);
+      if (a.digest && !c.digest) pr.push(`${a.name} digest missing now`);
+    }
+    if (pr.length) {
+      return { ok: false, kind: 'not-trusted', transient: false, status: 200, message: `previous stable ${previous.tag} changed since the snapshot: ${pr.join('; ')}` };
+    }
+    return { ok: true, kind: 'ok', transient: false, status: 200, value: rel };
+  });
+  if (!trust.ok) {
+    rb.outcome = 'refused';
+    rb.reason = trust.kind === 'not-trusted' ? trust.message : `cannot trust the previous stable ${previous.tag}: ${trust.message || trust.kind}`;
+    return rb;
+  }
+
+  rb.attempted = true;
+  const w = await writeAndReconcile(
+    'rollback-set-latest',
+    () => api.writeJson('PATCH', `repos/${repo}/releases/${previous.id}`, { make_latest: 'true' }),
+    async () => {
+      const l = await readLatest(api, repo);
+      if (!l.ok) return l;
+      if (l.latest && String(l.latest.id) === String(previous.id) && l.latest.tag_name === previous.tag) {
+        return { ok: true, value: l.latest };
+      }
+      return { ok: false, kind: 'error', transient: true, message: `releases/latest is ${l.latest ? l.latest.tag_name : 'none'}, not ${previous.tag}` };
+    },
+  );
+  if (!w.ok) {
+    rb.outcome = 'failed';
+    rb.reason = `rollback latest PATCH failed: ${w.kind}${w.status ? ` HTTP ${w.status}` : ''}${w.message ? ` — ${redact(w.message)}` : ''}`;
+    return rb;
+  }
+  rb.ok = true;
+  rb.outcome = 'restored';
+  rb.restored = { id: previous.id, tag: previous.tag };
+  note('rollback', `releases/latest restored to ${previous.tag} (id ${previous.id})${w.reconciledAfterFailure ? ' — reconciled after a failed/timed-out response' : ''}`);
+
+  if (typeof verifyPreviousPublic === 'function') {
+    try {
+      const pv = await verifyPreviousPublic(previous);
+      rb.reVerified = pv;
+      if (pv && pv.ok === false) {
+        rb.ok = false;
+        rb.outcome = 'restored-unverified';
+        rb.reason = `latest restored to ${previous.tag}, but the public re-verification failed: ${(pv.problems || [pv.detail || 'unknown']).join('; ')}`;
+      }
+    } catch (err) {
+      rb.ok = false;
+      rb.outcome = 'restored-unverified';
+      rb.reason = `latest restored to ${previous.tag}, but the public re-verification threw: ${err && err.message ? err.message : err}`;
+    }
+  }
+  return rb;
+}
+
+// ---------------------------------------------------------------------------
+// core: publishStableRelease
+// ---------------------------------------------------------------------------
+export async function publishStableRelease(opts = {}) {
+  const env = opts.env ?? process.env;
+  const secrets = [...collectSecrets(env), ...(opts.secrets || [])].filter(Boolean);
+  const log = opts.log ?? ((line) => process.stderr.write(`${line}\n`));
+  const sleep = opts.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const maxRetries = Number.isInteger(opts.maxRetries) ? opts.maxRetries : MAX_RETRIES_DEFAULT;
+  const backoffBaseMs = Number.isFinite(opts.backoffBaseMs) ? opts.backoffBaseMs : BACKOFF_BASE_MS_DEFAULT;
+  const quiet = !!opts.quiet;
+  const ghOverride = opts.gh || env[GH_SEAM_ENV] || '';
+
+  const repo = String(opts.repo ?? env.GITHUB_REPOSITORY ?? '');
+  const tag = String(opts.tag ?? env.TAG ?? '');
+  const version = String(opts.version ?? env.VERSION ?? (tag.startsWith('v') ? tag.slice(1) : tag));
+  const targetSha = String(opts.targetSha ?? env.GITHUB_SHA ?? '').toLowerCase();
+  const branch = String(opts.branch ?? env.GITHUB_REF_NAME ?? DEFAULT_BRANCH);
+  const title = String(opts.title ?? `OneBot fork ${version}`);
+  const assetsDir = String(opts.assetsDir ?? 'release-assets');
+  const publicKeyText = String(opts.publicKey ?? env.ALMA_UPDATE_PUBKEY ?? '');
+  const feedBase = String(opts.feedBase ?? env.FEED_BASE ?? `https://github.com/${repo}/releases/latest/download`).replace(/\/+$/, '');
+  const allowLocalHttp = !!opts.allowLocalHttp;
+  const verifyRetries = Number.isInteger(opts.verifyRetries) ? opts.verifyRetries : maxRetries;
+  const verifyBackoffMs = Number.isFinite(opts.verifyBackoffMs) ? opts.verifyBackoffMs : VERIFY_BACKOFF_MS_DEFAULT;
+  let notesBody = '';
+  if (typeof opts.notes === 'string') notesBody = opts.notes;
+  else if (opts.notesFile) notesBody = fs.readFileSync(String(opts.notesFile), 'utf8');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'onebot-recovery-'));
+  const timeouts = {
+    read: Number(opts.timeoutMs ?? TIMEOUT_MS_DEFAULT),
+    write: Number(opts.timeoutMs ?? TIMEOUT_MS_DEFAULT),
+    upload: Number(opts.uploadTimeoutMs ?? UPLOAD_TIMEOUT_MS_DEFAULT),
+  };
+
+  const trace = [];
+  const note = (stage, message, extra = {}) => {
+    const line = `[release-recovery] ${stage}: ${redact(message, secrets)}`;
+    trace.push({ stage, message: redact(message, secrets), ...extra });
+    if (!quiet) log(line);
+  };
+
+  const result = {
+    schema: SCHEMA,
+    ok: false,
+    outcome: 'failed',
+    kind: '',
+    failedAt: '',
+    repo,
+    tag,
+    version,
+    targetSha,
+    branch,
+    title,
+    attempts: [],
+    steps: trace,
+    keptAssets: [],
+    diagnostics: null,
+  };
+
+  function finish(ok, outcome, extra = {}) {
+    Object.assign(result, extra, { ok, outcome });
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch { /* ignore */ }
+    return result;
+  }
+
+  // input validation (fail before any API call)
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) return finish(false, 'failed', { kind: 'bad-input', failedAt: 'input', diagnostics: null, message: 'repo is missing or not owner/name' });
+  if (!/^v[0-9]+\.[0-9]+\.[0-9]+.*$/.test(tag)) return finish(false, 'failed', { kind: 'bad-input', failedAt: 'input', message: `tag ${JSON.stringify(tag)} is not v-prefixed` });
+  if (tag !== `v${version}`) return finish(false, 'failed', { kind: 'bad-input', failedAt: 'input', message: `tag ${tag} does not match version ${version}` });
+  if (!/^[0-9a-f]{40}$/.test(targetSha)) return finish(false, 'failed', { kind: 'bad-input', failedAt: 'input', message: `target sha ${JSON.stringify(targetSha)} is not a 40-hex commit sha` });
+
+  let assets = [];
+  try {
+    assets = loadAssets(assetsDir, opts.assets);
+  } catch (err) {
+    return finish(false, 'failed', { kind: 'bad-input', failedAt: 'input', message: `cannot read assets dir ${assetsDir}: ${err.message}` });
+  }
+  if (!assets.length) return finish(false, 'failed', { kind: 'bad-input', failedAt: 'input', message: `no asset files in ${assetsDir}` });
+  result.keptAssets = assets.map((a) => ({ name: a.name, size: a.size, sha256: a.sha256 }));
+  note('input', `tag=${tag} target=${targetSha} assets=${assets.map((a) => `${a.name}(${a.size}B,${a.sha256.slice(0, 12)})`).join(', ')}`);
+
+  // the post-publish public verification needs the trusted Ed25519 key: refuse
+  // BEFORE any write when it is missing or malformed (no draft, no upload, no
+  // publish — nothing to roll back).
+  {
+    const pk = parsePublicKey(publicKeyText);
+    if (!pk.ok) {
+      return finish(false, 'failed', { kind: 'bad-input', failedAt: 'input', message: `trusted public key is required for the post-publish public verification: ${pk.error}` });
+    }
+  }
+
+  const api = makeApi({ ghOverride, env, timeouts, tmpDir });
+
+  const { backoff, getWithRetry, writeAndReconcile } = makeRetryKit({
+    note,
+    sleep,
+    maxRetries,
+    backoffBaseMs,
+    attempts: result.attempts,
+    secrets,
+  });
 
   // ---- state snapshots -----------------------------------------------------
   let latestBeforeTag = null;
@@ -757,6 +1308,28 @@ export async function publishStableRelease(opts = {}) {
   if (String(release.target_commitish || '').toLowerCase() !== targetSha) {
     problems.push(`target_commitish ${release.target_commitish} != ${targetSha}`);
   }
+  // Byte-for-byte readback BEFORE anything becomes public: download every
+  // draft asset through the API and hash the bytes GitHub actually stored,
+  // compared with the locally verified signed files (the three release-assets
+  // files that verify-feed signed off) — not just the metadata digest.
+  const readbacks = [];
+  if (problems.length === 0) {
+    for (const asset of assets) {
+      const cur = (release.assets || []).find((x) => x.name === asset.name);
+      if (!cur) continue;
+      // eslint-disable-next-line no-await-in-loop
+      const dl = await getWithRetry(`readback:${asset.name}`, () => api.download(`repos/${repo}/releases/assets/${cur.id}`));
+      const ok = !!(dl.ok && dl.size === asset.size && dl.sha256 === asset.sha256);
+      readbacks.push({ name: asset.name, ok, size: dl.size ?? null, sha256: dl.sha256 ?? null });
+      if (!dl.ok) {
+        problems.push(`${asset.name}: readback download failed (${dl.kind}${dl.status ? ` HTTP ${dl.status}` : ''})`);
+        continue;
+      }
+      if (dl.size !== asset.size) problems.push(`${asset.name}: readback size ${dl.size} != local ${asset.size}`);
+      if (dl.sha256 !== asset.sha256) problems.push(`${asset.name}: readback sha256 ${dl.sha256} != local ${asset.sha256}`);
+    }
+  }
+  result.readback = readbacks;
   if (problems.length) {
     return fail('verify-complete', 'incomplete', { message: `draft is not complete: ${problems.join('; ')}` });
   }
@@ -768,7 +1341,28 @@ export async function publishStableRelease(opts = {}) {
       return fail('verify-complete', 'incomplete', { message: `verify hook refused: ${err && err.message ? err.message : err}` });
     }
   }
-  note('verify-complete', `all ${assets.length} asset(s) present with matching size+sha256; target ok; ready to publish`);
+  note('verify-complete', `all ${assets.length} asset(s) present with matching size+sha256 (read back byte-for-byte); target ok; ready to publish`);
+
+  // ---- 5c. snapshot the trusted previous stable BEFORE latest is switched ----
+  const prevSnap = await getWithRetry('snapshot-previous-stable', () => readLatest(api, repo));
+  if (!prevSnap.ok) return fail('snapshot-previous-stable', prevSnap.kind, prevSnap);
+  let previousStable = null;
+  if (prevSnap.latest) {
+    const pl = prevSnap.latest;
+    const ly = (pl.assets || []).find((a) => a.name === 'latest.yml');
+    previousStable = {
+      id: pl.id,
+      tag: pl.tag_name,
+      name: pl.name ?? '',
+      targetCommitish: pl.target_commitish ?? '',
+      assets: (pl.assets || []).map((a) => ({ name: a.name, size: a.size, digest: a.digest ?? null })),
+      latestYmlSha256: ly && typeof ly.digest === 'string' && ly.digest.indexOf('sha256:') === 0 ? ly.digest.slice(7) : null,
+    };
+    note('previous-stable', `previous stable: ${previousStable.tag} (id ${previousStable.id}, ${previousStable.assets.length} asset(s), latest.yml sha256 ${previousStable.latestYmlSha256 ? previousStable.latestYmlSha256.slice(0, 12) : 'n/a'})`);
+  } else {
+    note('previous-stable', 'no previous stable release exists — rollback will be unavailable');
+  }
+  result.previousStable = previousStable;
 
   // ---- 6. publish (draft -> latest published release) -----------------------
   const pub = await writeAndReconcile(
@@ -793,6 +1387,54 @@ export async function publishStableRelease(opts = {}) {
   });
   if (!latestFinal.ok) return fail('verify-latest', latestFinal.kind, latestFinal);
 
+  // ---- 8. public verification in this same job: full download + signature + feed
+  const publicVerify = await (async () => {
+    let last = { ok: false, attempts: 0, checks: [], problems: ['not attempted'] };
+    for (let attempt = 0; attempt <= verifyRetries; attempt += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      const v = await verifyPublicRelease({ feedBase, allowLocalHttp, publicKeyText, version, assets, timeoutMs: timeouts.read });
+      last = { ...v, attempts: attempt + 1 };
+      if (v.ok) {
+        note('verify-public', `public feed verified on attempt ${attempt + 1}: latest.yml bytes, full zip download, Ed25519 signature, SHA256SUMS.txt`);
+        break;
+      }
+      note('verify-public', `attempt ${attempt + 1}/${verifyRetries + 1} failed: ${v.problems.join('; ')}`);
+      if (attempt < verifyRetries) {
+        const ms = Math.min(verifyBackoffMs * 2 ** attempt, BACKOFF_CAP_MS);
+        result.attempts.push({ stage: 'verify-public', attempt: attempt + 1, reason: redact(v.problems.join('; '), secrets), backoffMs: ms });
+        if (ms > 0) await sleep(ms);
+      }
+    }
+    return last;
+  })();
+  result.publicVerify = publicVerify;
+
+  if (!publicVerify.ok) {
+    // bounded retries are exhausted: restore the previous latest, but only
+    // when latest is still this run's release AND the previous stable is still
+    // the one snapshotted before the publish (no concurrent change, no blind
+    // rollback); re-verify afterwards and report the red light with evidence.
+    const rb = await restorePrevious({
+      api,
+      repo,
+      published: { id: release.id, tag: release.tag_name },
+      previous: previousStable,
+      getWithRetry,
+      writeAndReconcile,
+      note,
+      verifyPreviousPublic: (prev) => verifyPreviousPublicFeed({ feedBase, allowLocalHttp, verifyBackoffMs, sleep, previous: prev }),
+    });
+    result.rollback = rb;
+    const diag = await diagnose('verify-public', 'post-verify-failed', { message: publicVerify.problems.join('; ') });
+    diag.publicVerify = { attempts: publicVerify.attempts, problems: publicVerify.problems, checks: publicVerify.checks };
+    diag.rollback = rb;
+    result.kind = 'post-verify-failed';
+    result.failedAt = 'verify-public';
+    result.diagnostics = diag;
+    note('verify-public', `FAILED (post-verify-failed): ${publicVerify.problems.join('; ')} — rollback ${rb.outcome}${rb.ok ? '' : ` (${rb.reason})`}`);
+    return finish(false, 'failed', { kind: 'post-verify-failed', failedAt: 'verify-public', diagnostics: diag, rollback: rb });
+  }
+
   note('done', `published ${tag} as latest`);
   return finish(true, 'published', {
     release: {
@@ -802,6 +1444,105 @@ export async function publishStableRelease(opts = {}) {
       targetCommitish: release.target_commitish,
       assets: (release.assets || []).map((a) => ({ name: a.name, size: a.size, digest: a.digest ?? null })),
     },
+  });
+}
+
+// ---------------------------------------------------------------------------
+// rollback-latest: the entry point for a LATER step that failed after a
+// successful publish-stable.  It takes the state JSON publish-stable wrote
+// with --json-out (published release + the previous stable snapshotted before
+// the switch) and restores the previous stable as latest, under the same
+// guards as the in-publish rollback.
+// ---------------------------------------------------------------------------
+export async function rollbackLatest(opts = {}) {
+  const env = opts.env ?? process.env;
+  const secrets = [...collectSecrets(env), ...(opts.secrets || [])].filter(Boolean);
+  const log = opts.log ?? ((line) => process.stderr.write(`${line}\n`));
+  const sleep = opts.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const maxRetries = Number.isInteger(opts.maxRetries) ? opts.maxRetries : MAX_RETRIES_DEFAULT;
+  const backoffBaseMs = Number.isFinite(opts.backoffBaseMs) ? opts.backoffBaseMs : BACKOFF_BASE_MS_DEFAULT;
+  const quiet = !!opts.quiet;
+  const ghOverride = opts.gh || env[GH_SEAM_ENV] || '';
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'onebot-recovery-'));
+  const trace = [];
+  const note = (stage, message) => {
+    const line = `[release-recovery] ${stage}: ${redact(message, secrets)}`;
+    trace.push({ stage, message: redact(message, secrets) });
+    if (!quiet) log(line);
+  };
+  const result = {
+    schema: SCHEMA,
+    ok: false,
+    outcome: 'failed',
+    kind: '',
+    failedAt: 'rollback-latest',
+    attempts: [],
+    steps: trace,
+    rollback: null,
+  };
+  function finish(ok, outcome, extra = {}) {
+    Object.assign(result, extra, { ok, outcome });
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+    return result;
+  }
+
+  let state = opts.state;
+  if (!state) {
+    try {
+      state = JSON.parse(fs.readFileSync(String(opts.stateFile ?? ''), 'utf8'));
+    } catch (err) {
+      return finish(false, 'failed', { kind: 'bad-state', message: `cannot read state file: ${err.message}` });
+    }
+  }
+  const repo = String(opts.repo ?? (state && state.repo) ?? env.GITHUB_REPOSITORY ?? '');
+  result.repo = repo;
+  if (!/^[a-z0-9-]+\/[a-z0-9-]+$/i.test(repo)) return finish(false, 'failed', { kind: 'bad-state', message: 'repo is missing' });
+  if (!(state && state.ok === true && state.outcome === 'published' && state.release && state.release.id != null && state.release.tag)) {
+    return finish(false, 'failed', {
+      kind: 'bad-state',
+      message: `state is not a successful publish-stable result (ok=${state && state.ok}, outcome=${state && state.outcome}) — nothing was published by that run, refusing to roll back`,
+    });
+  }
+  const published = { id: state.release.id, tag: state.release.tag };
+  const previous = state.previousStable || null;
+  result.published = published;
+  result.previousStable = previous;
+  result.targetSha = state.targetSha ?? null;
+  result.tag = state.tag ?? null;
+
+  const timeouts = {
+    read: Number(opts.timeoutMs ?? TIMEOUT_MS_DEFAULT),
+    write: Number(opts.timeoutMs ?? TIMEOUT_MS_DEFAULT),
+    upload: Number(opts.uploadTimeoutMs ?? UPLOAD_TIMEOUT_MS_DEFAULT),
+  };
+  const api = makeApi({ ghOverride, env, timeouts, tmpDir });
+  const { getWithRetry, writeAndReconcile } = makeRetryKit({ note, sleep, maxRetries, backoffBaseMs, attempts: result.attempts, secrets });
+  const feedBase = String(opts.feedBase ?? env.FEED_BASE ?? `https://github.com/${repo}/releases/latest/download`).replace(/\/+$/, '');
+  const allowLocalHttp = !!opts.allowLocalHttp;
+  const verifyBackoffMs = Number.isFinite(opts.verifyBackoffMs) ? opts.verifyBackoffMs : VERIFY_BACKOFF_MS_DEFAULT;
+
+  const rb = await restorePrevious({
+    api,
+    repo,
+    published,
+    previous,
+    getWithRetry,
+    writeAndReconcile,
+    note,
+    verifyPreviousPublic: (prev) => verifyPreviousPublicFeed({ feedBase, allowLocalHttp, verifyBackoffMs, sleep, previous: prev }),
+  });
+  result.rollback = rb;
+  if (rb.ok) {
+    return finish(true, rb.outcome === 'already-restored' ? 'already-rolled-back' : 'rolled-back', { rollback: rb });
+  }
+  return finish(false, 'failed', {
+    kind: rb.outcome === 'refused' ? 'rollback-refused' : 'rollback-failed',
+    rollback: rb,
+    message: rb.reason,
   });
 }
 
@@ -827,11 +1568,23 @@ VERSION, GITHUB_REF_NAME, GH_TOKEN).
   --backoff-base-ms <n>      default 1000
   --timeout-ms <n>           default 60000 (reads and non-upload writes)
   --upload-timeout-ms <n>    default 600000
+  --public-key <b64>         trusted Ed25519 public key (default $ALMA_UPDATE_PUBKEY)
+  --feed-base <url>          default $FEED_BASE or https://github.com/<repo>/releases/latest/download
+  --allow-local-http         allow http://127.0.0.1|localhost feed URLs (tests only)
+  --verify-retries <n>       post-publish public verification retries (default = --max-retries)
+  --verify-backoff-ms <n>    default 2000
   --json-out <file>          write the (redacted) result JSON
   --quiet                    only the RESULT line on stdout
 
+  rollback-latest --state <release-recovery.json> [--json-out <file>]
+  Roll the latest flag back to the previous stable recorded by a successful
+  publish-stable run (its --json-out state).  Only when releases/latest is
+  still that run's release and the previous stable is still the one that was
+  snapshotted before the publish; re-verifies afterwards.  Idempotent.
+
 Output: one stdout line  RELEASE_RECOVERY_RESULT {json}.  Exit 0 = published
-or already-published, 1 = failed (see diagnostics in the JSON).`;
+or already-published (publish-stable) / rolled-back or already-rolled-back
+(rollback-latest), 1 = failed (see diagnostics in the JSON).`;
 }
 
 export async function main(argv = process.argv.slice(2)) {
@@ -841,29 +1594,49 @@ export async function main(argv = process.argv.slice(2)) {
     return 0;
   }
   const cmd = a._[0] || 'publish-stable';
-  if (cmd !== 'publish-stable') {
+  const num = (v, d) => (v === undefined || v === true || v === '' ? d : Number(v));
+  const env = process.env;
+  let r;
+  if (cmd === 'publish-stable') {
+    r = await publishStableRelease({
+      repo: a.repo ?? env.GITHUB_REPOSITORY,
+      tag: a.tag ?? env.TAG,
+      version: a.version ?? env.VERSION,
+      targetSha: a['target-sha'] ?? env.GITHUB_SHA,
+      branch: a.branch ?? env.GITHUB_REF_NAME,
+      title: a.title,
+      notesFile: a['notes-file'],
+      notes: typeof a.notes === 'string' ? a.notes : undefined,
+      assetsDir: a['assets-dir'] ?? 'release-assets',
+      maxRetries: num(a['max-retries'], undefined),
+      backoffBaseMs: num(a['backoff-base-ms'], undefined),
+      timeoutMs: num(a['timeout-ms'], undefined),
+      uploadTimeoutMs: num(a['upload-timeout-ms'], undefined),
+      publicKey: a['public-key'],
+      feedBase: a['feed-base'],
+      allowLocalHttp: !!a['allow-local-http'],
+      verifyRetries: num(a['verify-retries'], undefined),
+      verifyBackoffMs: num(a['verify-backoff-ms'], undefined),
+      quiet: !!a.quiet,
+      env,
+    });
+  } else if (cmd === 'rollback-latest') {
+    r = await rollbackLatest({
+      stateFile: a.state ?? a['state-file'],
+      repo: a.repo,
+      maxRetries: num(a['max-retries'], undefined),
+      backoffBaseMs: num(a['backoff-base-ms'], undefined),
+      timeoutMs: num(a['timeout-ms'], undefined),
+      feedBase: a['feed-base'],
+      allowLocalHttp: !!a['allow-local-http'],
+      verifyBackoffMs: num(a['verify-backoff-ms'], undefined),
+      quiet: !!a.quiet,
+      env,
+    });
+  } else {
     process.stderr.write(`release-recovery: unknown command ${JSON.stringify(cmd)}\n${usage()}\n`);
     return 2;
   }
-  const num = (v, d) => (v === undefined || v === true || v === '' ? d : Number(v));
-  const env = process.env;
-  const r = await publishStableRelease({
-    repo: a.repo ?? env.GITHUB_REPOSITORY,
-    tag: a.tag ?? env.TAG,
-    version: a.version ?? env.VERSION,
-    targetSha: a['target-sha'] ?? env.GITHUB_SHA,
-    branch: a.branch ?? env.GITHUB_REF_NAME,
-    title: a.title,
-    notesFile: a['notes-file'],
-    notes: typeof a.notes === 'string' ? a.notes : undefined,
-    assetsDir: a['assets-dir'] ?? 'release-assets',
-    maxRetries: num(a['max-retries'], undefined),
-    backoffBaseMs: num(a['backoff-base-ms'], undefined),
-    timeoutMs: num(a['timeout-ms'], undefined),
-    uploadTimeoutMs: num(a['upload-timeout-ms'], undefined),
-    quiet: !!a.quiet,
-    env,
-  });
   const safe = JSON.parse(JSON.stringify(r, (k, v) => (k === 'env' ? undefined : v)));
   const line = JSON.stringify(safe);
   if (a['json-out']) fs.writeFileSync(String(a['json-out']), `${JSON.stringify(safe, null, 2)}\n`, 'utf8');
