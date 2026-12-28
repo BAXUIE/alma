@@ -7,7 +7,7 @@ index 56bd3bc4a..f6dd41cc4 100644
    "name": "alma",
    "private": true,
 -  "version": "0.4.3142",
-+  "version": "0.4.3142-onebot.6",
++  "version": "0.4.3142-onebot.7",
    "packageManager": "pnpm@10.14.0",
    "type": "module",
    "description": "AI agent harness and herdr GUI client for desktop and mobile",

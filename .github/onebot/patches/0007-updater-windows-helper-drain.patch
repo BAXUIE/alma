@@ -1,0 +1,847 @@
+diff --git a/desktop-native/internal/nupdate/fakegui_other_test.go b/desktop-native/internal/nupdate/fakegui_other_test.go
+new file mode 100644
+index 0000000..b698b7f
+--- /dev/null
++++ b/desktop-native/internal/nupdate/fakegui_other_test.go
+@@ -0,0 +1,11 @@
++//go:build !windows
++
++package nupdate
++
++import "testing"
++
++// fakeGUIExe is the Windows windowless fake GUI exe; never called elsewhere.
++func fakeGUIExe(t *testing.T) []byte {
++	t.Fatalf("fakeGUIExe is Windows-only")
++	return nil
++}
+diff --git a/desktop-native/internal/nupdate/fakegui_windows_test.go b/desktop-native/internal/nupdate/fakegui_windows_test.go
+new file mode 100644
+index 0000000..2801ba6
+--- /dev/null
++++ b/desktop-native/internal/nupdate/fakegui_windows_test.go
+@@ -0,0 +1,73 @@
++//go:build windows
++
++package nupdate
++
++import (
++	"os"
++	"os/exec"
++	"path/filepath"
++	"testing"
++)
++
++// fakeGUISource is a windowless GUI-subsystem stand-in for Alma (and, when
++// K2_FAKE_INSTALLER is set and it is called with /S /D=, for the NSIS installer):
++//   - relaunch mode: writes "reopened" next to itself (the real relaunch
++//     assertion, without a console window that a .bat via Start-Process made);
++//   - installer mode: writes VERSION into the /D= folder.
++const fakeGUISource = `package main
++
++import (
++	"os"
++	"path/filepath"
++	"strings"
++)
++
++func main() {
++	args := strings.Join(os.Args[1:], " ")
++	if v := os.Getenv("K2_FAKE_INSTALLER"); v != "" && strings.Contains(args, "/S") {
++		i := strings.Index(args, "/D=")
++		if i < 0 {
++			os.Exit(5)
++		}
++		dir := args[i+3:]
++		if err := os.MkdirAll(dir, 0o755); err != nil {
++			os.Exit(6)
++		}
++		if err := os.WriteFile(filepath.Join(dir, "VERSION"), []byte(v), 0o644); err != nil {
++			os.Exit(7)
++		}
++		return
++	}
++	self, err := os.Executable()
++	if err != nil {
++		os.Exit(1)
++	}
++	if err := os.WriteFile(filepath.Join(filepath.Dir(self), "reopened"), []byte("1"), 0o644); err != nil {
++		os.Exit(2)
++	}
++}
++`
++
++// fakeGUIExe builds the fake GUI exe with -H=windowsgui (PE subsystem 2, no
++// console window even when started by Start-Process) using a hidden go build.
++func fakeGUIExe(t *testing.T) []byte {
++	t.Helper()
++	goBin, err := exec.LookPath("go")
++	if err != nil {
++		t.Fatalf("go toolchain is needed to build the fake GUI app: %v", err)
++	}
++	dir := t.TempDir()
++	must(t, os.WriteFile(filepath.Join(dir, "main.go"), []byte(fakeGUISource), 0o644))
++	must(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module fakegui\n\ngo 1.22\n"), 0o644))
++	out := filepath.Join(dir, "Alma.exe")
++	cmd := exec.Command(goBin, "build", "-ldflags", "-H=windowsgui", "-o", out, ".")
++	cmd.Dir = dir
++	cmd.Env = append(os.Environ(), "GOTOOLCHAIN=local", "GOFLAGS=-mod=mod", "GOPROXY=off", "GOSUMDB=off")
++	cmd.SysProcAttr = hiddenSysProcAttr()
++	if b, err := cmd.CombinedOutput(); err != nil {
++		t.Fatalf("build fake GUI app: %v\n%s", err, b)
++	}
++	data, err := os.ReadFile(out)
++	must(t, err)
++	return data
++}
+diff --git a/desktop-native/internal/nupdate/ge1_onquit_test.go b/desktop-native/internal/nupdate/ge1_onquit_test.go
+index 0b67aad..fe5ecc7 100644
+--- a/desktop-native/internal/nupdate/ge1_onquit_test.go
++++ b/desktop-native/internal/nupdate/ge1_onquit_test.go
+@@ -88,13 +88,16 @@ func ge1DeadPid(t *testing.T) string {
+ 	if runtime.GOOS == "windows" {
+ 		cmd = exec.Command("cmd", "/c", "exit")
+ 	}
++	cmd.SysProcAttr = hiddenSysProcAttr()
+ 	must(t, cmd.Run())
+ 	return fmt.Sprint(cmd.Process.Pid)
+ }
+ 
+ func ge1Run(t *testing.T, name string, args ...string) {
+ 	t.Helper()
+-	if out, err := exec.Command(name, args...).CombinedOutput(); err != nil {
++	cmd := exec.Command(name, args...)
++	cmd.SysProcAttr = hiddenSysProcAttr() // no visible console window on Windows
++	if out, err := cmd.CombinedOutput(); err != nil {
+ 		t.Fatalf("%s: %v\n%s", name, err, out)
+ 	}
+ }
+@@ -271,6 +274,7 @@ func TestGe1WindowsHelper(t *testing.T) {
+ 	if runtime.GOOS != "windows" {
+ 		t.Skip("PowerShell helper")
+ 	}
++	app := fakeGUIExe(t) // windowless GUI-subsystem fake app (no console window)
+ 	for _, c := range ge1Cases() {
+ 		t.Run(c.String(), func(t *testing.T) {
+ 			dir := t.TempDir()
+@@ -281,29 +285,26 @@ func TestGe1WindowsHelper(t *testing.T) {
+ 			must(t, os.MkdirAll(newApp, 0o755))
+ 			must(t, os.WriteFile(filepath.Join(target, "VERSION"), []byte("1.0.0"), 0o644))
+ 			must(t, os.WriteFile(filepath.Join(newApp, "VERSION"), []byte("1.1.0"), 0o644))
+-			marker := filepath.Join(dir, "reopened")
+-			bat := "@echo x>\"" + marker + "\"\r\n"
+-			must(t, os.WriteFile(filepath.Join(newApp, "Alma.bat"), []byte(bat), 0o644))
+-			must(t, os.WriteFile(filepath.Join(target, "Alma.bat"), []byte(bat), 0o644))
++			marker := filepath.Join(target, "reopened")
++			must(t, os.WriteFile(filepath.Join(newApp, "Alma.exe"), app, 0o755))
++			must(t, os.WriteFile(filepath.Join(target, "Alma.exe"), app, 0o755))
+ 			script := filepath.Join(work, "swap.ps1")
+ 			must(t, os.WriteFile(script, []byte(windowsHelper), 0o644))
+ 			c.mark(t, work)
+-			ge1PS(t, script, ge1DeadPid(t), target, newApp, work, filepath.Join(target, "Alma.bat"))
++			ge1PS(t, script, ge1DeadPid(t), target, newApp, work, filepath.Join(target, "Alma.exe"))
+ 			ge1Check(t, c, ge1Read(filepath.Join(target, "VERSION")) == "1.1.0", work, marker)
+ 		})
+ 	}
+ }
+ 
+ // NsisUpdater: the installer run silently (/S /D=, no --force-run) on quit,
+-// the app not started again. The test binary is the installer (TestMain).
++// the app not started again. A windowless fake GUI exe is the installer and
++// the relaunched app (K2_FAKE_INSTALLER: it writes VERSION into /D=).
+ func TestGe1NSISHelper(t *testing.T) {
+ 	if runtime.GOOS != "windows" {
+ 		t.Skip("PowerShell helper")
+ 	}
+-	self, err := os.Executable()
+-	must(t, err)
+-	bin, err := os.ReadFile(self)
+-	must(t, err)
++	app := fakeGUIExe(t)
+ 	t.Setenv("K2_FAKE_INSTALLER", "1.1.0")
+ 	for _, c := range ge1Cases() {
+ 		t.Run(c.String(), func(t *testing.T) {
+@@ -313,11 +314,11 @@ func TestGe1NSISHelper(t *testing.T) {
+ 			must(t, os.MkdirAll(target, 0o755))
+ 			must(t, os.MkdirAll(work, 0o755))
+ 			must(t, os.WriteFile(filepath.Join(target, "VERSION"), []byte("1.0.0"), 0o644))
+-			marker := filepath.Join(dir, "reopened")
+-			exe := filepath.Join(target, "Alma.bat")
+-			must(t, os.WriteFile(exe, []byte("@echo x>\""+marker+"\"\r\n"), 0o644))
++			marker := filepath.Join(target, "reopened")
++			exe := filepath.Join(target, "Alma.exe")
++			must(t, os.WriteFile(exe, app, 0o755))
+ 			inst := filepath.Join(work, "alma-next.exe")
+-			must(t, os.WriteFile(inst, bin, 0o755))
++			must(t, os.WriteFile(inst, app, 0o755))
+ 			script := filepath.Join(work, "install.ps1")
+ 			must(t, os.WriteFile(script, []byte(k2NSISHelper), 0o644))
+ 			c.mark(t, work)
+diff --git a/desktop-native/internal/nupdate/hidden_proc_other_test.go b/desktop-native/internal/nupdate/hidden_proc_other_test.go
+new file mode 100644
+index 0000000..5c6b22a
+--- /dev/null
++++ b/desktop-native/internal/nupdate/hidden_proc_other_test.go
+@@ -0,0 +1,8 @@
++//go:build !windows
++
++package nupdate
++
++import "syscall"
++
++// hiddenSysProcAttr is a no-op off Windows.
++func hiddenSysProcAttr() *syscall.SysProcAttr { return nil }
+diff --git a/desktop-native/internal/nupdate/hidden_proc_windows_test.go b/desktop-native/internal/nupdate/hidden_proc_windows_test.go
+new file mode 100644
+index 0000000..46991e3
+--- /dev/null
++++ b/desktop-native/internal/nupdate/hidden_proc_windows_test.go
+@@ -0,0 +1,11 @@
++//go:build windows
++
++package nupdate
++
++import "syscall"
++
++// hiddenSysProcAttr starts any console child (powershell, cmd, go, ping, ...)
++// without a visible window: HideWindow + CREATE_NO_WINDOW (0x08000000).
++func hiddenSysProcAttr() *syscall.SysProcAttr {
++	return &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
++}
+diff --git a/desktop-native/internal/nupdate/k2_kinds_test.go b/desktop-native/internal/nupdate/k2_kinds_test.go
+index cb57128..7bf62da 100644
+--- a/desktop-native/internal/nupdate/k2_kinds_test.go
++++ b/desktop-native/internal/nupdate/k2_kinds_test.go
+@@ -43,7 +43,19 @@ func TestMain(m *testing.M) {
+ 		}
+ 		os.Exit(0)
+ 	}
+-	os.Exit(m.Run())
++	// On Windows, watch (in-process, EnumWindows) that no NEW visible console
++	// window appears while the tests run; they must all start children hidden.
++	stopWatch := startTestWindowWatch()
++	code := m.Run()
++	if stopWatch != nil {
++		if n := stopWatch(); n > 0 {
++			os.Stderr.WriteString("window-watch: visible terminal windows appeared during the tests\n")
++			if code == 0 {
++				code = 3
++			}
++		}
++	}
++	os.Exit(code)
+ }
+ 
+ func k2File(name string, b []byte) File {
+@@ -302,8 +314,9 @@ func TestK2NSISInstall(t *testing.T) {
+ 	}
+ 	self, err := os.Executable()
+ 	must(t, err)
+-	bin, err := os.ReadFile(self)
+-	must(t, err)
++	// The installer is a windowless GUI-subsystem fake exe (a console test
++	// binary started by Start-Process would open a visible console window).
++	bin := fakeGUIExe(t)
+ 	// Bytes appended to a PE (an overlay) leave it runnable.
+ 	next := append(append([]byte{}, bin...), c3Random(4, 64<<10)...)
+ 
+@@ -329,6 +342,7 @@ func TestK2NSISInstall(t *testing.T) {
+ 	}
+ 	app := exec.Command(self)
+ 	app.Env = append(os.Environ(), "K2_SLEEP=1")
++	app.SysProcAttr = hiddenSysProcAttr()
+ 	must(t, app.Start())
+ 	t.Cleanup(func() { app.Process.Kill(); app.Wait() })
+ 
+@@ -410,7 +424,9 @@ func TestK2NSISHelperScript(t *testing.T) {
+ 		if err := os.WriteFile(path, []byte(k2NSISHelper), 0o644); err != nil {
+ 			t.Fatal(err)
+ 		}
+-		if out, err := exec.Command(pwsh, "-NoProfile", "-Command", "$null = [scriptblock]::Create((Get-Content -Raw '"+path+"'))").CombinedOutput(); err != nil {
++		ps := exec.Command(pwsh, "-NoProfile", "-Command", "$null = [scriptblock]::Create((Get-Content -Raw '"+path+"'))")
++		ps.SysProcAttr = hiddenSysProcAttr()
++		if out, err := ps.CombinedOutput(); err != nil {
+ 			t.Fatalf("pwsh cannot parse k2NSISHelper: %v\n%s", err, out)
+ 		}
+ 	}
+diff --git a/desktop-native/internal/nupdate/nupdate_test.go b/desktop-native/internal/nupdate/nupdate_test.go
+index 347f1ac..07d60ef 100644
+--- a/desktop-native/internal/nupdate/nupdate_test.go
++++ b/desktop-native/internal/nupdate/nupdate_test.go
+@@ -283,6 +283,7 @@ func testConfig(ff *fakeFeed, target, exe, version string) *Config {
+ func sleeper(t *testing.T) *exec.Cmd {
+ 	t.Helper()
+ 	cmd := exec.Command("sleep", "30")
++	cmd.SysProcAttr = hiddenSysProcAttr()
+ 	must(t, cmd.Start())
+ 	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+ 	return cmd
+diff --git a/desktop-native/internal/nupdate/termwatch_other_test.go b/desktop-native/internal/nupdate/termwatch_other_test.go
+new file mode 100644
+index 0000000..b11d9b4
+--- /dev/null
++++ b/desktop-native/internal/nupdate/termwatch_other_test.go
+@@ -0,0 +1,6 @@
++//go:build !windows
++
++package nupdate
++
++// startTestWindowWatch is Windows-only.
++func startTestWindowWatch() func() int { return nil }
+diff --git a/desktop-native/internal/nupdate/termwatch_windows_test.go b/desktop-native/internal/nupdate/termwatch_windows_test.go
+new file mode 100644
+index 0000000..403f218
+--- /dev/null
++++ b/desktop-native/internal/nupdate/termwatch_windows_test.go
+@@ -0,0 +1,84 @@
++//go:build windows
++
++package nupdate
++
++import (
++	"os"
++	"sync"
++	"syscall"
++	"time"
++	"unsafe"
++)
++
++var (
++	modUser32            = syscall.NewLazyDLL("user32.dll")
++	procEnumWindows      = modUser32.NewProc("EnumWindows")
++	procGetClassNameW    = modUser32.NewProc("GetClassNameW")
++	procIsWindowVisible  = modUser32.NewProc("IsWindowVisible")
++	enumVisibleTerminals map[uintptr]string
++)
++
++// enumVisibleTermCb is created once; EnumWindows calls it for every top-level
++// window while enumVisibleTerminals points at the current result map.
++var enumVisibleTermCb = syscall.NewCallback(func(hwnd, lparam uintptr) uintptr {
++	if r, _, _ := procIsWindowVisible.Call(hwnd); r == 0 {
++		return 1
++	}
++	var buf [128]uint16
++	n, _, _ := procGetClassNameW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
++	if n == 0 {
++		return 1
++	}
++	cls := syscall.UTF16ToString(buf[:n])
++	switch cls {
++	case "ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS", "PseudoConsoleWindow":
++		enumVisibleTerminals[hwnd] = cls
++	}
++	return 1
++})
++
++// visibleTerminalWindows lists the visible console/terminal windows of this
++// desktop right now (same process, EnumWindows).
++func visibleTerminalWindows() map[uintptr]string {
++	enumVisibleTerminals = map[uintptr]string{}
++	procEnumWindows.Call(enumVisibleTermCb, 0)
++	return enumVisibleTerminals
++}
++
++// startTestWindowWatch records the visible terminal windows before the tests
++// run and watches (in-process, EnumWindows every 10ms) for any NEW one. The
++// returned stop function reports how many new visible terminal windows
++// appeared while watching.
++func startTestWindowWatch() func() int {
++	base := visibleTerminalWindows()
++	stop := make(chan struct{})
++	done := make(chan int, 1)
++	go func() {
++		seen := map[uintptr]bool{}
++		tick := time.NewTicker(10 * time.Millisecond)
++		defer tick.Stop()
++		for {
++			select {
++			case <-stop:
++				done <- len(seen)
++				return
++			case <-tick.C:
++				for h, cls := range visibleTerminalWindows() {
++					if _, ok := base[h]; !ok && !seen[h] {
++						seen[h] = true
++						os.Stderr.WriteString("window-watch: NEW visible terminal window appeared: " + cls + "\n")
++					}
++				}
++			}
++		}
++	}()
++	var once sync.Once
++	var n int
++	return func() int {
++		once.Do(func() {
++			close(stop)
++			n = <-done
++		})
++		return n
++	}
++}
+diff --git a/desktop-native/internal/nupdate/update.go b/desktop-native/internal/nupdate/update.go
+index 79b6d9c..f38526d 100644
+--- a/desktop-native/internal/nupdate/update.go
++++ b/desktop-native/internal/nupdate/update.go
+@@ -658,23 +658,102 @@ if [ -f "$work/relaunch" ]; then reopen "$@" & fi
+ rm -rf "$work"
+ `
+ 
+-// The Windows helper: the same in PowerShell, retrying the moves while
+-// the exiting app still holds its files.
++// windowsHelperDrain stops processes the exiting app left behind inside the
++// install root so the swap below can move the directory aside. Only an
++// executable strictly under the normalized install root is matched: a sibling
++// whose name shares the prefix (Alma-old), a process outside the root (another
++// Alma install) or the helper itself ($PID) is never touched. It is its own
++// constant so the tests can load its functions directly.
++const windowsHelperDrain = `function ConvertTo-NormalPath([string]$p) {
++  if (-not $p) { return '' }
++  $p = $p -replace '^\\\\\?\\', ''
++  $p = $p.Replace('/', '\')
++  try { $p = [IO.Path]::GetFullPath($p) } catch {}
++  return $p.TrimEnd('\')
++}
++$installRoot = ConvertTo-NormalPath $target
++$mainExePath = ConvertTo-NormalPath $exe
++$helperSession = (Get-Process -Id $PID).SessionId
++function Test-SafeInstallRoot([string]$root) {
++  if (-not $root) { return $false }
++  if ($root -match '^[A-Za-z]:$') { return $false }
++  if ($root -match '^[A-Za-z]:\\[^\\].*$') { return $true }
++  if ($root -match '^\\\\[^\\]+\\[^\\]+\\[^\\].*$') { return $true }
++  return $false
++}
++function Test-InInstallRoot([string]$path) {
++  if (-not $path -or -not $installRoot -or -not (Test-SafeInstallRoot $installRoot)) { return $false }
++  $norm = ConvertTo-NormalPath $path
++  if (-not $norm) { return $false }
++  return $norm.StartsWith($installRoot + '\', [StringComparison]::OrdinalIgnoreCase)
++}
++function Test-IsMainExe([string]$path) {
++  if (-not $mainExePath -or -not $path) { return $false }
++  return (ConvertTo-NormalPath $path).Equals($mainExePath, [StringComparison]::OrdinalIgnoreCase)
++}
++function Stop-InstallRootProcesses([int]$selfPid = $PID) {
++  if (-not (Test-SafeInstallRoot $installRoot)) { return }
++  $found = @{}
++  $cimOk = $false
++  try {
++    $all = @(Get-CimInstance Win32_Process -ErrorAction Stop)
++    $cimOk = $true
++    foreach ($c in $all) {
++      $id = [int]$c.ProcessId
++      if ($id -eq $selfPid) { continue }
++      if ($null -ne $c.SessionId -and [int]$c.SessionId -ne $helperSession) { continue }
++      if (Test-InInstallRoot $c.ExecutablePath) { $found[$id] = $true }
++    }
++  } catch {}
++  if (-not $cimOk) {
++    try {
++      foreach ($p in @(Get-Process -ErrorAction Stop)) {
++        $id = [int]$p.Id
++        if ($id -eq $selfPid) { continue }
++        try { if ([int]$p.SessionId -ne $helperSession) { continue } } catch {}
++        $path = $null
++        try { $path = $p.Path } catch {}
++        if (-not $path) { try { $path = $p.MainModule.FileName } catch {} }
++        if (Test-InInstallRoot $path) { $found[$id] = $true }
++      }
++    } catch {}
++  }
++  foreach ($id in @($found.Keys)) {
++    try {
++      $proc = Get-Process -Id $id -ErrorAction Stop
++      $path = $null
++      try { $path = $proc.Path } catch {}
++      if (-not (Test-InInstallRoot $path)) { continue }
++      if (Test-IsMainExe $path) { continue }
++      Stop-Process -InputObject $proc -Force -ErrorAction Stop
++    } catch {}
++  }
++}
++`
++
++// The Windows helper: the same in PowerShell, killing residual processes
++// inside the install root first (the exiting app's server/helpers keep files
++// open, which made the move fail after ~10s), then retrying the moves for
++// about 45 seconds while Windows releases the handles.
+ const windowsHelper = `param([int]$procId, [string]$target, [string]$new, [string]$work, [string]$exe)
+ try { Wait-Process -Id $procId -ErrorAction SilentlyContinue } catch {}
+ if ((Test-Path (Join-Path $work 'on-quit-only')) -and -not (Test-Path (Join-Path $work 'quit')) -and -not (Test-Path (Join-Path $work 'relaunch'))) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue; exit 0 }
+-function Remove-Retry($dir) {
++` + windowsHelperDrain + `function Remove-Retry($dir) {
+   for ($i = 0; $i -lt 60 -and (Test-Path -LiteralPath $dir); $i++) {
+     Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+     if (Test-Path -LiteralPath $dir) { Start-Sleep -Milliseconds 500 }
+   }
+ }
+-function Move-Retry($from, $to) {
+-  for ($i = 0; $i -lt 50; $i++) {
+-    try { Move-Item -LiteralPath $from -Destination $to -ErrorAction Stop; return $true } catch { Start-Sleep -Milliseconds 200 }
++function Move-Retry($from, $to, [int]$tries = 150, [int]$sleepMs = 300) {
++  for ($i = 0; $i -lt $tries; $i++) {
++    try {
++      if ([IO.Directory]::Exists($from)) { [IO.Directory]::Move($from, $to) } else { [IO.File]::Move($from, $to) }
++      return $true
++    } catch { Start-Sleep -Milliseconds $sleepMs }
+   }
+   return $false
+ }
++Stop-InstallRootProcesses
+ if (-not (Move-Retry $target (Join-Path $work 'old'))) { Set-Content (Join-Path $work 'failed') 'move aside failed'; exit 1 }
+ if (-not (Move-Retry $new $target)) {
+   Move-Retry (Join-Path $work 'old') $target | Out-Null
+diff --git a/desktop-native/internal/nupdate/windows_helper_test.go b/desktop-native/internal/nupdate/windows_helper_test.go
+new file mode 100644
+index 0000000..0bdc152
+--- /dev/null
++++ b/desktop-native/internal/nupdate/windows_helper_test.go
+@@ -0,0 +1,85 @@
++package nupdate
++
++import (
++	"strings"
++	"testing"
++)
++
++// TestWindowsHelperScriptContract pins the windowsHelper contract on every
++// platform (the real PowerShell behaviour is exercised in
++// windows_helper_windows_test.go on Windows):
++//
++//   - residual processes inside the install root are stopped BEFORE Move-Retry;
++//   - the move retry window is ~45s (150 x 300ms), injectable through
++//     Move-Retry's $tries/$sleepMs parameters;
++//   - the match is a strict directory-boundary prefix after normalization
++//     (sibling prefixes and installRoot\.. never match), case-insensitive,
++//     and the running helper ($selfPid = $PID) is excluded;
++//   - only PS 5.1 syntax is used.
++func TestWindowsHelperScriptContract(t *testing.T) {
++	for _, want := range []string{
++		// existing contract
++		"function Remove-Retry($dir)",
++		"Remove-Retry $work\n",
++		"Wait-Process -Id $procId",
++		// drain helpers
++		"function ConvertTo-NormalPath([string]$p)",
++		`$p = $p -replace '^\\\\\?\\', ''`,
++		`$p = $p.Replace('/', '\')`,
++		"[IO.Path]::GetFullPath($p)",
++		"$installRoot = ConvertTo-NormalPath $target",
++		"function Test-InInstallRoot([string]$path)",
++		"$installRoot + '\\'",
++		"[StringComparison]::OrdinalIgnoreCase",
++		"function Test-SafeInstallRoot([string]$root)",
++		"if ($root -match '^[A-Za-z]:$') { return $false }",
++		"$mainExePath = ConvertTo-NormalPath $exe",
++		"$helperSession = (Get-Process -Id $PID).SessionId",
++		"function Test-IsMainExe([string]$path)",
++		"function Stop-InstallRootProcesses([int]$selfPid = $PID)",
++		"if ($id -eq $selfPid) { continue }",
++		"Get-CimInstance Win32_Process -ErrorAction Stop",
++		"$cimOk = $true",
++		"if (-not $cimOk) {",
++		"Get-Process -ErrorAction Stop",
++		"[int]$c.SessionId -ne $helperSession",
++		"$proc = Get-Process -Id $id -ErrorAction Stop",
++		"if (Test-IsMainExe $path) { continue }",
++		"Stop-Process -InputObject $proc -Force -ErrorAction Stop",
++		// injectable ~45s retry window
++		"function Move-Retry($from, $to, [int]$tries = 150, [int]$sleepMs = 300)",
++		"for ($i = 0; $i -lt $tries; $i++)",
++		"Start-Sleep -Milliseconds $sleepMs",
++	} {
++		if !strings.Contains(windowsHelper, want) {
++			t.Errorf("windowsHelper missing %q", want)
++		}
++	}
++	if strings.Contains(windowsHelper, "$i -lt 50") || strings.Contains(windowsHelper, "Milliseconds 200") {
++		t.Errorf("old ~10s retry window is still present")
++	}
++	// 150 tries x 300ms = 45s.
++	if 150*300 != 45*1000 {
++		t.Fatalf("retry window no longer ~45s: %dms", 150*300)
++	}
++	// The drain call must run after its definition and right before the first
++	// Move-Retry call.
++	idxDef := strings.Index(windowsHelper, "function Stop-InstallRootProcesses")
++	idxCall := strings.Index(windowsHelper, "Stop-InstallRootProcesses\nif (-not (Move-Retry")
++	if idxDef < 0 || idxCall < 0 || idxDef >= idxCall {
++		t.Fatalf("Stop-InstallRootProcesses must be defined before its call, and the call must precede Move-Retry (def=%d call=%d)", idxDef, idxCall)
++	}
++	if got := strings.Count(windowsHelper, "Stop-InstallRootProcesses"); got < 2 {
++		t.Errorf("expected the Stop-InstallRootProcesses definition and call, got %d occurrences", got)
++	}
++	for _, bad := range []string{" && ", " || ", " ?? "} {
++		if strings.Contains(windowsHelper, bad) {
++			t.Errorf("windowsHelper contains non-PS5.1 token %q", bad)
++		}
++	}
++	for _, bad := range []string{" && ", " || ", " ?? "} {
++		if strings.Contains(windowsHelperDrain, bad) {
++			t.Errorf("windowsHelperDrain contains non-PS5.1 token %q", bad)
++		}
++	}
++}
+diff --git a/desktop-native/internal/nupdate/windows_helper_windows_test.go b/desktop-native/internal/nupdate/windows_helper_windows_test.go
+new file mode 100644
+index 0000000..e9c2281
+--- /dev/null
++++ b/desktop-native/internal/nupdate/windows_helper_windows_test.go
+@@ -0,0 +1,257 @@
++//go:build windows
++
++package nupdate
++
++import (
++	"fmt"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strings"
++	"syscall"
++	"testing"
++	"time"
++)
++
++func winPS(t *testing.T, script string) (string, error) {
++	t.Helper()
++	ps, err := exec.LookPath("powershell.exe")
++	if err != nil {
++		t.Skip("powershell.exe not available")
++	}
++	file := filepath.Join(t.TempDir(), "helper-test.ps1")
++	must(t, os.WriteFile(file, []byte(script), 0o644))
++	cmd := exec.Command(ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", file)
++	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
++	out, err := cmd.CombinedOutput()
++	return strings.TrimSpace(string(out)), err
++}
++
++func psQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
++
++func psBool(b bool) string {
++	if b {
++		return "$true"
++	}
++	return "$false"
++}
++
++// TestWindowsHelperInstallRootBoundary normalizes ExecutablePath like
++// Windows would (\\?\ prefix, forward slashes, GetFullPath for ..) and then
++// requires the strict install-root boundary: a child path, a different case,
++// or a child that resolves inside is a match; a sibling prefix, a path
++// outside, the root itself, or installRoot\.. escaping it is not.
++func TestWindowsHelperInstallRootBoundary(t *testing.T) {
++	cases := []struct {
++		path string
++		want bool
++	}{
++		{`C:\Apps\Alma\Alma.exe`, true},
++		{`C:\Apps\Alma\sub\node.exe`, true},
++		{`c:\apps\alma\alma-server.exe`, true},
++		{`\\?\C:\Apps\Alma\bin\bun.exe`, true},
++		{`C:/Apps/Alma/rtk.exe`, true},
++		{`C:\Apps\Alma\sub\..\Alma.exe`, true},
++		{`C:\Apps\Alma-old\Alma.exe`, false},
++		{`C:\Apps\Alma2\Alma.exe`, false},
++		{`C:\Apps\AlmaX\Alma.exe`, false},
++		{`C:\Apps\Other\Alma.exe`, false},
++		{`C:\Apps\Alma`, false},
++		{`C:\Apps\Alma\`, false},
++		{`C:\Apps\Alma\..\Alma-old\Alma.exe`, false},
++		{`C:\Apps\Alma\..\..\Windows\System32\cmd.exe`, false},
++		{`\\?\C:\Apps\Alma\..\Alma-old\Alma.exe`, false},
++		{``, false},
++	}
++	for _, target := range []string{`C:\Apps\Alma`, `C:\Apps\ALMA\`} {
++		var b strings.Builder
++		b.WriteString("$target = " + psQuote(target) + "\n")
++		b.WriteString(windowsHelperDrain)
++		b.WriteString("\n$cases = @(\n")
++		for i, c := range cases {
++			sep := ","
++			if i == len(cases)-1 {
++				sep = ""
++			}
++			fmt.Fprintf(&b, "  @(%s, %s)%s\n", psQuote(c.path), psBool(c.want), sep)
++		}
++		b.WriteString(")\n$fail = @()\n")
++		b.WriteString("foreach ($c in $cases) { $got = Test-InInstallRoot $c[0]; if ($got -ne $c[1]) { $fail += ($c[0] + ' => ' + $got) } }\n")
++		// Unsafe roots (empty, drive root) must reject every path.
++		b.WriteString("$installRoot = ConvertTo-NormalPath 'C:\\'\n")
++		b.WriteString("if (Test-InInstallRoot 'C:\\Windows\\System32\\cmd.exe') { Write-Output 'drive-root-matched'; exit 1 }\n")
++		b.WriteString("$installRoot = ConvertTo-NormalPath 'C:'\n")
++		b.WriteString("if (Test-InInstallRoot 'C:\\Apps\\Alma\\Alma.exe') { Write-Output 'bare-drive-matched'; exit 1 }\n")
++		b.WriteString("$installRoot = ''\n")
++		b.WriteString("if (Test-InInstallRoot 'C:\\Apps\\Alma\\Alma.exe') { Write-Output 'empty-root-matched'; exit 1 }\n")
++		b.WriteString("if ($fail.Count -gt 0) { Write-Output ($fail -join '; '); exit 1 }\nWrite-Output 'boundary-ok'\n")
++		out, err := winPS(t, b.String())
++		if err != nil || out != "boundary-ok" {
++			t.Fatalf("target %q: %v\n%s", target, err, out)
++		}
++	}
++}
++
++type winProc struct {
++	cmd  *exec.Cmd
++	done chan error
++}
++
++func (p winProc) exited(wait time.Duration) bool {
++	select {
++	case <-p.done:
++		return true
++	case <-time.After(wait):
++		return false
++	}
++}
++
++func (p winProc) kill() {
++	if p.cmd.Process != nil {
++		p.cmd.Process.Kill()
++	}
++	select {
++	case <-p.done:
++	default:
++	}
++}
++
++// startCopyOf launches a long-running ping.exe copied to dir, so its
++// ExecutablePath is under dir.
++func startCopyOf(t *testing.T, dir, src, name string) winProc {
++	t.Helper()
++	dst := filepath.Join(dir, name)
++	if _, err := os.Stat(dst); err != nil {
++		data, err := os.ReadFile(src)
++		must(t, err)
++		must(t, os.WriteFile(dst, data, 0o755))
++	}
++	cmd := exec.Command(dst, "-n", "120", "127.0.0.1")
++	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
++	must(t, cmd.Start())
++	done := make(chan error, 1)
++	go func() { done <- cmd.Wait() }()
++	return winProc{cmd, done}
++}
++
++// TestWindowsHelperStopsOnlyInstallRootProcesses proves the drain:
++//   - a process inside the install root is stopped;
++//   - a process whose directory shares the name prefix (Alma-old) survives;
++//   - a process outside the root survives;
++//   - the pid passed as -selfPid (the helper's own $PID by default) survives
++//     even though its ExecutablePath is inside the root.
++func TestWindowsHelperStopsOnlyInstallRootProcesses(t *testing.T) {
++	base := t.TempDir()
++	root := filepath.Join(base, "Alma")
++	sibling := filepath.Join(base, "Alma-old")
++	external := filepath.Join(base, "elsewhere")
++	for _, d := range []string{root, sibling, external} {
++		must(t, os.MkdirAll(d, 0o755))
++	}
++	src, err := exec.LookPath("ping.exe")
++	if err != nil {
++		t.Skip("ping.exe not available")
++	}
++	victim := startCopyOf(t, root, src, "ping.exe")
++	guard := startCopyOf(t, root, src, "ping.exe")    // same exe path as victim
++	mainLike := startCopyOf(t, root, src, "Alma.exe") // "newly opened Alma" main exe
++	sib := startCopyOf(t, sibling, src, "ping.exe")
++	ext := startCopyOf(t, external, src, "ping.exe")
++	t.Cleanup(func() {
++		for _, p := range []winProc{victim, guard, mainLike, sib, ext} {
++			p.kill()
++		}
++	})
++	time.Sleep(800 * time.Millisecond) // let CIM / Get-Process see them
++
++	// $exe is the main app exe: a process running it must never be killed.
++	script := "$target = " + psQuote(root) + "\n$exe = " + psQuote(filepath.Join(root, "Alma.exe")) + "\n" + windowsHelperDrain +
++		"\nStop-InstallRootProcesses -selfPid " + fmt.Sprint(guard.cmd.Process.Pid) + "\nWrite-Output 'drain-done'\n"
++	out, err := winPS(t, script)
++	if err != nil || out != "drain-done" {
++		t.Fatalf("drain failed: %v\n%s", err, out)
++	}
++	if !victim.exited(6 * time.Second) {
++		t.Fatalf("process inside the install root was not stopped")
++	}
++	for name, p := range map[string]winProc{"sibling prefix": sib, "external": ext, "selfPid": guard, "new main exe": mainLike} {
++		if p.exited(700 * time.Millisecond) {
++			t.Errorf("%s process was stopped, want it untouched", name)
++		}
++	}
++}
++
++func moveRetryFunc(t *testing.T) string {
++	t.Helper()
++	i := strings.Index(windowsHelper, "function Move-Retry")
++	if i < 0 {
++		t.Fatal("windowsHelper has no Move-Retry")
++	}
++	j := strings.Index(windowsHelper[i:], "\nStop-InstallRootProcesses")
++	if j < 0 {
++		t.Fatal("windowsHelper has no Stop-InstallRootProcesses call after Move-Retry")
++	}
++	return windowsHelper[i : i+j]
++}
++
++// TestWindowsHelperMoveRetryWaitsForRelease makes the target directory hold a
++// file opened without delete sharing for ~1.2s: the very first Move-Item
++// fails, and the real Move-Retry function (45s budget) must wait and then move.
++func TestWindowsHelperMoveRetryWaitsForRelease(t *testing.T) {
++	base := t.TempDir()
++	target := filepath.Join(base, "Alma")
++	work := filepath.Join(base, "work")
++	must(t, os.MkdirAll(target, 0o755))
++	must(t, os.MkdirAll(work, 0o755))
++	lock := filepath.Join(target, "lock.dat")
++	must(t, os.WriteFile(lock, []byte("x"), 0o644))
++	ps, err := exec.LookPath("powershell.exe")
++	if err != nil {
++		t.Skip("powershell.exe not available")
++	}
++	hold := exec.Command(ps, "-NoProfile", "-NonInteractive", "-Command",
++		"$f=[IO.File]::Open("+psQuote(lock)+",'Open','Read','Read'); Start-Sleep -Milliseconds 1200; $f.Close()")
++	hold.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
++	must(t, hold.Start())
++	t.Cleanup(func() { hold.Process.Kill(); hold.Wait() })
++	time.Sleep(400 * time.Millisecond)
++
++	dest := filepath.Join(work, "old")
++	script := "$target = " + psQuote(target) + "\n" + windowsHelperDrain + moveRetryFunc(t) +
++		"\nif (-not (Move-Retry " + psQuote(target) + " " + psQuote(dest) + ")) { exit 1 }\nWrite-Output 'moved'\n"
++	started := time.Now()
++	out, err := winPS(t, script)
++	elapsed := time.Since(started)
++	if err != nil || out != "moved" {
++		t.Fatalf("Move-Retry did not wait out the lock: %v\n%s", err, out)
++	}
++	if _, err := os.Stat(filepath.Join(dest, "lock.dat")); err != nil {
++		t.Fatalf("moved directory is missing lock.dat: %v", err)
++	}
++	if elapsed < 700*time.Millisecond {
++		t.Errorf("move returned in %v: the directory lock was not exercised", elapsed)
++	}
++}
++
++// TestWindowsHelperMoveRetryTimeoutIsParamDriven injects $tries/$sleepMs so
++// the timeout path (returns $false, no source ever appears) runs in
++// milliseconds instead of the production 45s budget.
++func TestWindowsHelperMoveRetryTimeoutIsParamDriven(t *testing.T) {
++	base := t.TempDir()
++	target := filepath.Join(base, "Alma")
++	must(t, os.MkdirAll(target, 0o755))
++	missing := filepath.Join(base, "does-not-exist")
++	dest := filepath.Join(base, "old")
++	script := "$target = " + psQuote(target) + "\n" + windowsHelperDrain + moveRetryFunc(t) +
++		"\n$r = Move-Retry " + psQuote(missing) + " " + psQuote(dest) + " 3 20\n" +
++		"if ($r) { Write-Output 'unexpected-true'; exit 1 }\nWrite-Output 'timed-out'\n"
++	started := time.Now()
++	out, err := winPS(t, script)
++	elapsed := time.Since(started)
++	if err != nil || out != "timed-out" {
++		t.Fatalf("Move-Retry timeout: %v\n%s", err, out)
++	}
++	if elapsed > 10*time.Second {
++		t.Errorf("injected timeout took %v, want milliseconds", elapsed)
++	}
++}

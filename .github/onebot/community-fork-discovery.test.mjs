@@ -237,7 +237,7 @@ function runCase(spec = {}) {
     GITHUB_REF_NAME: 'onebot/v1',
     GITHUB_SERVER_URL: 'https://github.com',
   };
-  const p = spawnSync(bashExe(), ['case.sh'], { cwd: dir, env, encoding: 'utf8', timeout: 120000 });
+  const p = spawnSync(bashExe(), ['case.sh'], { cwd: dir, env, encoding: 'utf8', timeout: 120000, windowsHide: true });
   const summary = fs.existsSync(path.join(dir, 'summary.out'))
     ? fs.readFileSync(path.join(dir, 'summary.out'), 'utf8')
     : '';

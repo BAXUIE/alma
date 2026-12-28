@@ -450,7 +450,7 @@ test('CLI end-to-end: handoff, then dedupe on rerun, then refuse on untrusted ru
         '--out', outFile,
         '--now', '2026-12-28T02:40:00.000Z',
       ],
-      { encoding: 'utf8' },
+      { encoding: 'utf8', windowsHide: true },
     );
     assert.equal(r1.status, 0, r1.stderr);
     const res1 = parseLine(r1.stdout);
@@ -467,7 +467,7 @@ test('CLI end-to-end: handoff, then dedupe on rerun, then refuse on untrusted ru
     const r2 = spawnSync(
       process.execPath,
       [script, '--run', runFile, '--evidence', evFile, '--log', logFile, '--state', stateFile],
-      { encoding: 'utf8' },
+      { encoding: 'utf8', windowsHide: true },
     );
     assert.equal(r2.status, 0, r2.stderr);
     const res2 = parseLine(r2.stdout);
@@ -480,13 +480,13 @@ test('CLI end-to-end: handoff, then dedupe on rerun, then refuse on untrusted ru
     const r3 = spawnSync(
       process.execPath,
       [script, '--run', runFile, '--evidence', evFile, '--log', logFile, '--state', stateFile],
-      { encoding: 'utf8' },
+      { encoding: 'utf8', windowsHide: true },
     );
     assert.equal(r3.status, 1);
     assert.equal(parseLine(r3.stdout).decision, 'refuse');
 
     // missing required arguments -> exit 2
-    const r4 = spawnSync(process.execPath, [script], { encoding: 'utf8' });
+    const r4 = spawnSync(process.execPath, [script], { encoding: 'utf8', windowsHide: true });
     assert.equal(r4.status, 2);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

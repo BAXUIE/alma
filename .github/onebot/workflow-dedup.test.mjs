@@ -200,7 +200,7 @@ function makeZip(dir, name, manifestText) {
     // A zip without BUILD-MANIFEST.json at all.
     const py = spawnSync(pythonExe(), ['-c',
       'import sys, zipfile\nz = zipfile.ZipFile(sys.argv[1], "w")\nz.writestr("other.txt", "x")\nz.close()\n', zipPath],
-      { encoding: 'utf8' });
+      { encoding: 'utf8', windowsHide: true });
     assert.equal(py.status, 0, py.stderr);
     return zipPath;
   }
@@ -208,7 +208,7 @@ function makeZip(dir, name, manifestText) {
   fs.writeFileSync(mf, manifestText, 'utf8');
   const py = spawnSync(pythonExe(), ['-c',
     'import sys, zipfile\nz = zipfile.ZipFile(sys.argv[1], "w")\nz.write(sys.argv[2], "BUILD-MANIFEST.json")\nz.close()\n',
-    zipPath, mf], { encoding: 'utf8' });
+    zipPath, mf], { encoding: 'utf8', windowsHide: true });
   assert.equal(py.status, 0, py.stderr);
   return zipPath;
 }
@@ -219,7 +219,7 @@ function makeEvidenceZip(dir, name, evidenceText) {
   fs.writeFileSync(evPath, evidenceText, 'utf8');
   const py = spawnSync(pythonExe(), ['-c',
     'import sys, zipfile\nz = zipfile.ZipFile(sys.argv[1], "w")\nz.write(sys.argv[2], "evidence.json")\nz.close()\n',
-    zipPath, evPath], { encoding: 'utf8' });
+    zipPath, evPath], { encoding: 'utf8', windowsHide: true });
   assert.equal(py.status, 0, py.stderr);
   fs.rmSync(evPath, { force: true });
   return zipPath;
@@ -506,7 +506,7 @@ function runDedup({ event = 'schedule', schedule = '', slotRuns = [], failSlot =
     UPSTREAM_TAG: upstreamTag,
     WORKFLOW_FILE: 'onebot-release.yml',
   };
-  const p = spawnSync(bashExe(), ['case.sh'], { cwd: dir, env, encoding: 'utf8', timeout: 60000 });
+  const p = spawnSync(bashExe(), ['case.sh'], { cwd: dir, env, encoding: 'utf8', timeout: 60000, windowsHide: true });
   const outText = fs.existsSync(path.join(dir, 'out.txt')) ? fs.readFileSync(path.join(dir, 'out.txt'), 'utf8') : '';
   const out = {};
   for (const line of outText.split(/\r?\n/)) {
@@ -989,7 +989,7 @@ test('wiring: verify and build fetch the pinned manifest baseline tag before ver
 const releaseMjs = path.join(here, 'release.mjs');
 
 function runReleaseMjs(args) {
-  const p = spawnSync(process.execPath, [releaseMjs, ...args], { encoding: 'utf8', timeout: 60000 });
+  const p = spawnSync(process.execPath, [releaseMjs, ...args], { encoding: 'utf8', timeout: 60000, windowsHide: true });
   return { status: p.status, stdout: p.stdout || '', stderr: p.stderr || '' };
 }
 
@@ -1339,7 +1339,7 @@ function runSummary(overrides = {}, { jobs = { total_count: 0, jobs: [] }, failJ
     ...overrides,
   };
   fs.writeFileSync(env.GITHUB_STEP_SUMMARY, '', 'utf8');
-  const p = spawnSync(bashExe(), ['case.sh'], { cwd: dir, env, encoding: 'utf8', timeout: 60000 });
+  const p = spawnSync(bashExe(), ['case.sh'], { cwd: dir, env, encoding: 'utf8', timeout: 60000, windowsHide: true });
   const summary = fs.existsSync(env.GITHUB_STEP_SUMMARY) ? fs.readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8') : '';
   const evPath = path.join(dir, 'release-evidence', 'evidence.json');
   const raw = fs.existsSync(evPath) ? fs.readFileSync(evPath, 'utf8') : '';
@@ -1609,7 +1609,7 @@ function validateEvidenceWithAcceptance(raw, { runId = 424242, runAttempt = 1, h
   const file = path.join(dir, 'evidence.json');
   fs.writeFileSync(file, raw, 'utf8');
   const p = spawnSync(process.execPath, [RELEASE_ACCEPT, '--validate-evidence', file,
-    '--run', String(runId), '--run-attempt', String(runAttempt), '--head-sha', headSha], { encoding: 'utf8', timeout: 60000 });
+    '--run', String(runId), '--run-attempt', String(runAttempt), '--head-sha', headSha], { encoding: 'utf8', timeout: 60000, windowsHide: true });
   fs.rmSync(dir, { recursive: true, force: true });
   let json = null;
   try {
@@ -2320,7 +2320,7 @@ process.exit(process.env.STUB_RB_OK === '1' ? 0 : 1);
     ...extraEnv,
   };
   if (setup) setup(fix, env);
-  const r = spawnSync(bashExe(), ['step.sh'], { cwd: dir, env, encoding: 'utf8' });
+  const r = spawnSync(bashExe(), ['step.sh'], { cwd: dir, env, encoding: 'utf8', windowsHide: true });
   const calls = fs.existsSync(path.join(fix, 'calls.log')) ? fs.readFileSync(path.join(fix, 'calls.log'), 'utf8') : '';
   const ghOut = fs.existsSync(path.join(dir, 'gh_output')) ? fs.readFileSync(path.join(dir, 'gh_output'), 'utf8') : '';
   return { status: r.status, stdout: r.stdout || '', stderr: r.stderr || '', calls, ghOut, fixtureDir: fix, workDir: dir };
