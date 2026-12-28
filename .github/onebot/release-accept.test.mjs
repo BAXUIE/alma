@@ -790,6 +790,9 @@ test('workflow wiring: read-only, trusted triggers only, dispatch re-check', () 
   // scripts come from the default branch only
   assert.match(wfText, /ref: \$\{\{ github\.event\.repository\.default_branch \}\}/);
   assert.doesNotMatch(wfText, /workflow_run\.head_sha/);
+  // the self-test reads this workflow file from the sparse checkout, so the
+  // checkout must cover .github (not only .github/onebot) or the run dies on ENOENT
+  assert.match(wfText, /sparse-checkout: \.github\s*$/m);
   // the acceptance script and its self-test run
   assert.match(wfText, /node --test trusted\/\.github\/onebot\/release-accept\.test\.mjs/);
   assert.match(wfText, /node trusted\/\.github\/onebot\/release-accept\.mjs/);

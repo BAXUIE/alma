@@ -78,6 +78,10 @@ case "$args" in
     if [ -f "$CASE_DIR/fail-releases" ]; then echo "gh: simulated release list failure" >&2; exit 1; fi
     cat "$CASE_DIR/releases.json" 2>/dev/null || echo "[]"
     ;;
+  *"repos/BAXUIE/alma/releases?"*)
+    if [ -f "$CASE_DIR/fail-releases" ]; then echo "gh: simulated release list failure" >&2; exit 1; fi
+    cat "$CASE_DIR/releases.json" 2>/dev/null || echo "[]"
+    ;;
   *"/actions/workflows/"*"/runs?"*)
     case "$args" in
       *"created="*)
@@ -643,8 +647,11 @@ test('wiring: draft stays manual-draft-only; stable publish is its own clean job
   assert.doesNotMatch(stable, /\n\s+environment:/);
   assert.match(stable, /verify-feed/);
   assert.match(stable, /verify-stable/);
-  assert.match(stable, /--latest/);
-  assert.match(stable, /--draft=false --latest/);
+  // stable publishes through release-recovery.mjs; the module flips the draft
+  // to the latest published release via the REST API (make_latest)
+  assert.match(stable, /release-recovery\.mjs publish-stable/);
+  const recoverySrc = fs.readFileSync(path.join(repoRoot, '.github', 'onebot', 'release-recovery.mjs'), 'utf8');
+  assert.match(recoverySrc, /make_latest:\s*'true'/);
   for (const j of ['sign', 'release-draft', 'release-stable']) {
     const blk = jobBlock(j);
     assert.match(blk, /sparse-checkout: \.github\/onebot/, `${j}: trusted sparse checkout`);
@@ -969,6 +976,13 @@ const SUMMARY_SCRIPT = extractStepRun('Write the run summary');
 
 const SUMMARY_FAKE_GH = `#!/usr/bin/env bash
 set -u
+case "$*" in
+  *"/actions/jobs/"*"/logs"*)
+    if [ -f "$SUMMARY_CASE/fail-verify-log" ]; then echo "gh: simulated log fetch failure" >&2; exit 1; fi
+    cat "$SUMMARY_CASE/verify.log" 2>/dev/null || exit 1
+    exit 0
+    ;;
+esac
 if [ -f "$SUMMARY_CASE/fail-jobs" ]; then echo "gh: simulated jobs API failure" >&2; exit 1; fi
 cat "$SUMMARY_CASE/jobs.json" 2>/dev/null || echo '{"jobs":[]}'
 `;
@@ -983,13 +997,19 @@ function summaryJob(name, conclusion, steps = [], htmlUrl = '') {
   };
 }
 
-function runSummary(overrides = {}, { jobs = { total_count: 0, jobs: [] }, failJobs = false } = {}) {
+function runSummary(overrides = {}, { jobs = { total_count: 0, jobs: [] }, failJobs = false, verifyLog = null, failVerifyLog = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wf-sum-'));
   fs.writeFileSync(path.join(dir, 'summary.sh'), SUMMARY_SCRIPT + '\n', 'utf8');
   fs.mkdirSync(path.join(dir, 'bin'));
   fs.writeFileSync(path.join(dir, 'bin', 'gh'), SUMMARY_FAKE_GH.replace(/\r\n/g, '\n'), { mode: 0o755 });
   fs.writeFileSync(path.join(dir, 'jobs.json'), JSON.stringify(jobs), 'utf8');
   if (failJobs) fs.writeFileSync(path.join(dir, 'fail-jobs'), '1');
+  // The real conflict-handoff script (as the sparse checkout puts it at trusted/)
+  const chDst = path.join(dir, 'trusted', '.github', 'onebot', 'conflict-handoff.mjs');
+  fs.mkdirSync(path.dirname(chDst), { recursive: true });
+  fs.copyFileSync(path.join(repoRoot, '.github', 'onebot', 'conflict-handoff.mjs'), chDst);
+  if (verifyLog !== null) fs.writeFileSync(path.join(dir, 'verify.log'), verifyLog, 'utf8');
+  if (failVerifyLog) fs.writeFileSync(path.join(dir, 'fail-verify-log'), '1');
   fs.writeFileSync(path.join(dir, 'case.sh'), '#!/usr/bin/env bash\nexport PATH="$PWD/bin:$PATH"\nbash ./summary.sh\n', 'utf8');
   const env = {
     ...process.env,
@@ -1009,6 +1029,7 @@ function runSummary(overrides = {}, { jobs = { total_count: 0, jobs: [] }, failJ
     SCHEDULE: '',
     RUN_ATTEMPT: '1',
     HEAD_SHA: FORK_SHA,
+    DEFAULT_BRANCH: 'onebot/v1',
     GH_TOKEN: 'test-token',
     GH_REPO: REPO,
     RUN_URL: 'https://github.com/BAXUIE/alma/actions/runs/424242',
@@ -1439,4 +1460,181 @@ test('catch-up: runs outside the slot window are ignored (no cross-day / cross-s
     slotRuns: [{ id: '7022', status: 'completed', conclusion: 'success', created_at: '2026-12-27T22:17:30Z' }],
   });
   assert.equal(inWindow.out.slot_decision, 'skip_succeeded');
+});
+
+
+// ---------------------------------------------------------------------------
+// Stable publish through release-recovery.mjs, draft-visible release listing,
+// and summary verify-conflict handoff (#68 consumes; pending, not dispatched).
+// ---------------------------------------------------------------------------
+const VERIFY_PATCH_STEP = '补丁源校验 · apply the pinned OneBot patch series to the baseline';
+
+function conflictVerifyLog({ tag = 'v0.4.3124', sha12 = UPSTREAM_SHA.slice(0, 12) } = {}) {
+  return [
+    '== 补丁源校验 · patch series vs .github/onebot/series-manifest.json ==',
+    '  [PASS] patch 1 0001-onebot-channel.patch patch-id ae0b2690aa23',
+    `::error::patch 1 (0001-onebot-channel.patch) does not apply to ${tag} (${sha12}) as written:`,
+    '::error::error: patch failed: bin/alma:1063',
+    '::error::error: bin/alma: patch does not apply',
+    '::error::error: patch failed: server-go/internal/chatsend/chatsend.go:65',
+    '::error::error: server-go/internal/chatsend/chatsend.go: patch does not apply',
+    '',
+  ].join('\n');
+}
+
+function verifyFailedJobs() {
+  return {
+    total_count: 1,
+    jobs: [summaryJob('Patch source check + OneBot compat gate', 'failure', [
+      ['Check out the fork', 'success'],
+      [VERIFY_PATCH_STEP, 'failure'],
+      ['OneBot compat gate · static anchors', 'skipped'],
+    ], 'https://github.com/BAXUIE/alma/actions/runs/424242/job/51')],
+  };
+}
+
+test('wiring: stable publish goes through release-recovery.mjs; verify-stable and verify-feed stay; drafts are visible via REST', () => {
+  const rs = jobBlock('release-stable');
+  // the original verify-stable gate and feed re-verification remain in place
+  assert.match(rs, /node trusted\/\.github\/onebot\/release\.mjs verify-stable/);
+  assert.match(rs, /Re-verify signature, public key, version and source of the bytes about to be published/);
+  // the inline gh release writes were replaced by the recovery module CLI
+  assert.doesNotMatch(rs, /gh release create/);
+  assert.doesNotMatch(rs, /gh release edit/);
+  assert.doesNotMatch(rs, /gh release upload/);
+  assert.match(rs, /node trusted\/\.github\/onebot\/release-recovery\.mjs publish-stable/);
+  assert.match(rs, /--notes-file "\$notes"/);
+  assert.match(rs, /--assets-dir release-assets/);
+  assert.match(rs, /--tag "\$TAG" --version "\$VERSION"/);
+  assert.match(rs, /--json-out "\$GITHUB_WORKSPACE\/release-recovery\.json"/);
+  // release-recovery.mjs lives under .github/onebot, covered by the sparse checkout
+  assert.match(rs, /sparse-checkout: \.github\/onebot/);
+  assert.equal(fs.existsSync(path.join(repoRoot, '.github', 'onebot', 'release-recovery.mjs')), true);
+  // release listing for the anti-rollback gate uses the REST API so drafts are
+  // visible (gh release list hides drafts; gh 2.103 has no --include-drafts)
+  assert.doesNotMatch(rs, /^\s+gh release list/m);
+  assert.match(rs, /gh api "repos\/\$GITHUB_REPOSITORY\/releases\?per_page=100"/);
+  assert.match(rs, /isDraft: \.draft/);
+  // dedup also lists via REST (drafts stay "not published")
+  assert.doesNotMatch(jobBlock('dedup'), /^\s+gh release list/m);
+  assert.match(jobBlock('dedup'), /gh api "repos\/\$THIS_REPO\/releases\?per_page=100"/);
+  // no extra write scope: still exactly two contents: write jobs
+  assert.equal([...wfText.matchAll(/^\s+contents:\s*write\s*$/gm)].length, 2);
+  assert.equal([...wfText.matchAll(/secrets\.ALMA_UPDATE_SIGNING_KEY/g)].length, 1);
+});
+
+test('wiring: summary checks out conflict-handoff.mjs via sparse checkout and records the conflict fields only for verify', () => {
+  const sm = jobBlock('summary');
+  assert.match(sm, /uses: actions\/checkout@11bd71901bbe5b1630ceea73d27597364c9af683/);
+  assert.match(sm, /sparse-checkout: \.github\/onebot/);
+  assert.match(sm, /path: trusted/);
+  assert.match(sm, /persist-credentials: false/);
+  assert.match(SUMMARY_SCRIPT, /trusted\/\.github\/onebot\/conflict-handoff\.mjs/);
+  assert.match(SUMMARY_SCRIPT, /--failed_stage.*verify|"\$failed_stage" = "verify"/);
+  assert.match(SUMMARY_SCRIPT, /补丁源校验\*/);
+  assert.match(SUMMARY_SCRIPT, /ONEBOT_CONFLICT_HANDOFF/);
+  for (const f of ['conflictDetected', 'conflictHandoff', 'conflictDedupeKey', 'conflictFiles', 'conflictStatus']) {
+    assert.match(SUMMARY_SCRIPT, new RegExp(`"${f}"\\s*:`), `evidence must carry ${f}`);
+  }
+  // summary wording stays pending — nothing claims a DS dispatch happened
+  assert.match(SUMMARY_SCRIPT, /pending — nothing is dispatched here/);
+  assert.doesNotMatch(SUMMARY_SCRIPT, /已派\s?DS|DS (has been )?(dispatched|started|invoked)/i);
+});
+
+test('summary conflict: a REAL verify patch-replay conflict yields the structured handoff fields (pending, dedupe key = upstreamSha)', () => {
+  const r = runSummary({
+    RESULT_VERIFY: 'failure',
+    RESULT_BUILD: 'skipped',
+    RESULT_SIGN: 'skipped',
+    RESULT_STABLE: 'skipped',
+    UPSTREAM_TAG: 'v0.4.3124',
+    UPSTREAM_COMMIT: UPSTREAM_SHA,
+    PATCH_VERSION: '0.4.3124-onebot.6',
+  }, { jobs: verifyFailedJobs(), verifyLog: conflictVerifyLog() });
+  assert.equal(r.status, 0, r.stderr);
+  const ev = JSON.parse(r.raw);
+  assert.equal(ev.decision, 'blocked');
+  assert.equal(ev.failedStage, 'verify');
+  assert.equal(ev.conflictDetected, true, r.stdout + ' | ' + r.stderr);
+  assert.equal(ev.conflictHandoff, 'handoff');
+  assert.equal(ev.conflictDedupeKey, UPSTREAM_SHA);
+  assert.equal(ev.conflictStatus, 'pending');
+  assert.ok(Array.isArray(ev.conflictFiles));
+  assert.deepEqual([...ev.conflictFiles].sort(), ['bin/alma', 'server-go/internal/chatsend/chatsend.go']);
+  assert.match(r.stdout, /ONEBOT_CONFLICT_HANDOFF /);
+  assert.match(r.summary, /\| conflict detected \| `true` \|/);
+  assert.match(r.summary, /pending — nothing is dispatched here; #68 consumes this and dedupes by upstream sha/);
+  assert.match(r.summary, /conflict dedupe key \(upstream sha\)/);
+  // no raw log text leaks into the summary or evidence
+  assert.doesNotMatch(r.summary, /patch failed: bin\/alma:1063/);
+  assert.doesNotMatch(r.raw, /patch failed: bin\/alma/);
+});
+
+test('summary conflict: non-conflict verify failures and dark logs stay none/0 (never reported as a conflict)', () => {
+  // verify failed at a different step -> conflict-handoff is not even invoked
+  const other = runSummary({
+    RESULT_VERIFY: 'failure', RESULT_BUILD: 'skipped', RESULT_SIGN: 'skipped', RESULT_STABLE: 'skipped',
+  }, {
+    jobs: { total_count: 1, jobs: [summaryJob('Patch source check + OneBot compat gate', 'failure', [
+      ['OneBot compat gate · full internal/onebot Go suite (all tests)', 'failure'],
+    ])] },
+    verifyLog: conflictVerifyLog(),
+  });
+  assert.equal(other.status, 0, other.stderr);
+  let ev = JSON.parse(other.raw);
+  assert.equal(ev.conflictDetected, false);
+  assert.equal(ev.conflictHandoff, 'none');
+  assert.equal(ev.conflictDedupeKey, '');
+  assert.deepEqual(ev.conflictFiles, []);
+  assert.equal(ev.conflictStatus, '');
+  assert.doesNotMatch(other.summary, /conflict detected/);
+
+  // the patch step failed but the log carries no conflict header -> none
+  const clean = runSummary({
+    RESULT_VERIFY: 'failure', RESULT_BUILD: 'skipped', RESULT_SIGN: 'skipped', RESULT_STABLE: 'skipped',
+    UPSTREAM_TAG: 'v0.4.3124', UPSTREAM_COMMIT: UPSTREAM_SHA,
+  }, { jobs: verifyFailedJobs(), verifyLog: '::error::verify-series failed: tree mismatch\n' });
+  assert.equal(clean.status, 0, clean.stderr);
+  ev = JSON.parse(clean.raw);
+  assert.equal(ev.conflictDetected, false);
+  assert.equal(ev.conflictHandoff, 'none');
+  assert.equal(ev.conflictDedupeKey, '');
+
+  // conflict header naming a DIFFERENT upstream sha -> refused, not a conflict
+  const wrong = runSummary({
+    RESULT_VERIFY: 'failure', RESULT_BUILD: 'skipped', RESULT_SIGN: 'skipped', RESULT_STABLE: 'skipped',
+    UPSTREAM_TAG: 'v0.4.3124', UPSTREAM_COMMIT: UPSTREAM_SHA,
+  }, { jobs: verifyFailedJobs(), verifyLog: conflictVerifyLog({ sha12: OTHER_SHA.slice(0, 12) }) });
+  assert.equal(wrong.status, 0, wrong.stderr);
+  ev = JSON.parse(wrong.raw);
+  assert.equal(ev.conflictDetected, false);
+  assert.equal(ev.conflictHandoff, 'refuse');
+
+  // log fetch failure degrades to none, the run is still blocked and the summary works
+  const dark = runSummary({
+    RESULT_VERIFY: 'failure', RESULT_BUILD: 'skipped', RESULT_SIGN: 'skipped', RESULT_STABLE: 'skipped',
+  }, { jobs: verifyFailedJobs(), failVerifyLog: true });
+  assert.equal(dark.status, 0, dark.stderr);
+  ev = JSON.parse(dark.raw);
+  assert.equal(ev.decision, 'blocked');
+  assert.equal(ev.conflictDetected, false);
+  assert.equal(ev.conflictHandoff, 'none');
+});
+
+test('summary conflict: normal stable publish / dedup / active runs carry no conflict fields and no handoff', () => {
+  for (const over of [
+    {},
+    { DEDUP_SKIP: 'true', DEDUP_REASON: 'dedup', RESULT_VERIFY: 'skipped', RESULT_BUILD: 'skipped', RESULT_SIGN: 'skipped', RESULT_STABLE: 'skipped' },
+  ]) {
+    const r = runSummary(over);
+    assert.equal(r.status, 0, r.stderr);
+    const ev = JSON.parse(r.raw);
+    assert.equal(ev.conflictDetected, false);
+    assert.equal(ev.conflictHandoff, 'none');
+    assert.equal(ev.conflictDedupeKey, '');
+    assert.deepEqual(ev.conflictFiles, []);
+    assert.equal(ev.conflictStatus, '');
+    assert.doesNotMatch(r.summary, /conflict detected/);
+    assert.doesNotMatch(r.stdout, /ONEBOT_CONFLICT_HANDOFF/);
+  }
 });

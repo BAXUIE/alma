@@ -618,7 +618,9 @@ jobs:
           #    not make a scheduled run redundant: the version for this upstream
           #    tag must actually be published. A lookup error never skips.
           rel_ok=false
-          if gh release list --repo "$THIS_REPO" --limit 200 --json tagName,isDraft > "$tmp/releases.json" 2> "$tmp/rel.err"; then
+          # REST API (not `gh release list`, which hides drafts): drafts come
+          # back with draft=true and stay "not published" for this gate.
+          if gh api "repos/$THIS_REPO/releases?per_page=100" --jq '[.[] | {tagName: .tag_name, isDraft: .draft}]' > "$tmp/releases.json" 2> "$tmp/rel.err"; then
             rel_ok=true
           else
             echo "::warning title=dedup::could not list releases; not skipping: $(tail -c 300 "$tmp/rel.err" | tr '\n' ' ')"
@@ -1767,8 +1769,13 @@ jobs:
           VERSION: ${{ needs.verify.outputs.patch_version }}
         run: |
           set -euo pipefail
-          gh release list --repo "$GITHUB_REPOSITORY" --limit 200 \
-            --json tagName,isDraft,isPrerelease > releases.json
+          # REST API, not `gh release list` (which hides drafts): drafts are
+          # returned with draft=true and mapped to isDraft so verify-stable can
+          # tell a leftover draft apart from a published release. Real API
+          # check: /releases includes draft:true entries; gh 2.103 has no
+          # --include-drafts flag.
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '[.[] | {tagName: .tag_name, isDraft: .draft, isPrerelease: .prerelease}]' > releases.json
           node trusted/.github/onebot/release.mjs verify-stable \
             --releases releases.json \
             --tag "$TAG" \
@@ -1825,24 +1832,21 @@ jobs:
           nothing installs itself.
           EOF
 
-          mapfile -t assets < <(find release-assets -type f -print | sort)
-          [ "${#assets[@]}" -gt 0 ] || { echo "::error::no release assets to publish"; exit 1; }
-
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "draft release $TAG exists; refreshing its assets and publishing it as latest"
-            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
-              --title "OneBot fork $VERSION" --notes-file "$notes"
-            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
-            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
-          else
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
-              --latest \
-              --title "OneBot fork $VERSION" \
-              --notes-file "$notes" \
-              --target "${{ github.sha }}" \
-              "${assets[@]}"
-          fi
-          echo "::notice title=stable released::release $TAG published as the latest Release; the latest feed now serves $FEED_NAME"
+          # The publish sequence now runs through release-recovery.mjs: create
+          # draft -> upload -> verify API digest (sha256) of every asset ->
+          # publish as latest, with at most 3 retries + backoff on transient
+          # errors, read-back reconcile before/after every write, resumable
+          # same-target drafts, and a non-retried redacted 401/403 diagnostic.
+          # verify-stable above already cleared anti-rollback + same-version;
+          # it is kept exactly as it was.
+          node trusted/.github/onebot/release-recovery.mjs publish-stable \
+            --notes-file "$notes" \
+            --assets-dir release-assets \
+            --tag "$TAG" --version "$VERSION" \
+            --title "OneBot fork $VERSION" \
+            --target-sha "${{ github.sha }}" \
+            --json-out "$GITHUB_WORKSPACE/release-recovery.json"
+          echo "::notice title=stable released::release $TAG published as the latest Release (release-recovery.mjs); the latest feed now serves $FEED_NAME"
 
       - name: Verify the published latest feed serves these exact bytes
         if: steps.gate.outputs.already_published != 'true'
@@ -1901,6 +1905,18 @@ jobs:
       contents: read
       actions: read
     steps:
+      # The verify-stage conflict handoff script runs from the trusted default
+      # branch only (sparse checkout covers .github/onebot, i.e.
+      # conflict-handoff.mjs). Read-only, no persisted credentials.
+      - name: Check out the conflict-handoff script from the default branch only
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github/onebot
+          fetch-depth: 1
+          persist-credentials: false
+          path: trusted
+
       - name: Write the run summary
         shell: bash
         env:
@@ -1919,6 +1935,7 @@ jobs:
           SCHEDULE: ${{ github.event.schedule }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
           HEAD_SHA: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -2006,6 +2023,7 @@ jobs:
             failed_stage=""
             first_failed_step=""
             failed_job_url=""
+            conflict_job_id=""
             if [ -n "$blocked" ]; then
               first_blocked="${blocked# }"
               failed_stage="${first_blocked%%(*}"
@@ -2017,6 +2035,7 @@ jobs:
                   case "$k" in
                     step) first_failed_step="$v" ;;
                     url) failed_job_url="$v" ;;
+                    jobid) conflict_job_id="$v" ;;
                   esac
                 done < <(python3 - "$tmpj/jobs.json" "$failed_stage" <<'PY'
           import json, sys
@@ -2064,6 +2083,7 @@ jobs:
               if pick is None:
                   print("step=unknown (no failed job in the jobs API response)")
                   print("url=")
+                  print("jobid=")
               else:
                   steps = sorted(pick.get("steps") or [], key=lambda s: s.get("number") or 0)
                   step = ""
@@ -2073,6 +2093,7 @@ jobs:
                           break
                   print("step=" + (step or "unknown (job has no step-level failure)"))
                   print("url=" + clean(pick.get("html_url") or ""))
+                  print("jobid=" + str(pick.get("id") or ""))
           except Exception:
               print("step=unknown (jobs API response could not be parsed)")
               print("url=")
@@ -2081,8 +2102,96 @@ jobs:
               else
                 first_failed_step="unknown (jobs API lookup failed)"
               fi
-              rm -rf "$tmpj"
             fi
+
+            # Verify-stage REAL patch-replay conflict only: run
+            # conflict-handoff.mjs on the failed verify job's log (read-only,
+            # fixed regexes, untrusted log text never printed). Structured
+            # fields go into the summary + evidence.json. Nothing is dispatched
+            # here: status stays pending and #68 consumes + dedupes by upstream
+            # sha persistently.
+            conflict_handoff_line=""
+            conflict_detected="false"
+            conflict_handoff="none"
+            conflict_dedupe_key=""
+            conflict_files_json="[]"
+            conflict_status=""
+            if [ -n "$blocked" ] && [ "$failed_stage" = "verify" ] && [[ "$first_failed_step" == 补丁源校验* ]] && [ -n "${conflict_job_id:-}" ]; then
+              ch_script="trusted/.github/onebot/conflict-handoff.mjs"
+              if [ -f "$ch_script" ] && gh api "repos/$GH_REPO/actions/jobs/$conflict_job_id/logs" > "$tmpj/verify.log.raw" 2>/dev/null; then
+                if [ "$(head -c 2 "$tmpj/verify.log.raw" 2>/dev/null)" = "PK" ]; then
+                  unzip -p "$tmpj/verify.log.raw" > "$tmpj/verify.log" 2>/dev/null || : > "$tmpj/verify.log"
+                else
+                  cp "$tmpj/verify.log.raw" "$tmpj/verify.log"
+                fi
+                ch_ver="${PATCH_VERSION:-${EXPECTED_VERSION:-}}"
+                ch_ver="${ch_ver#v}"
+                CH_VER="$ch_ver" CH_UP_TAG="${UPSTREAM_TAG:-}" CH_UP_SHA="${UPSTREAM_COMMIT:-}" \
+                CH_RUN_ID="${GITHUB_RUN_ID:-0}" CH_RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-1}" \
+                CH_HEAD="${HEAD_SHA:-}" CH_BRANCH="${DEFAULT_BRANCH:-onebot/v1}" \
+                CH_EVENT="${EVENT_NAME:-schedule}" CH_REPO="${GH_REPO:-}" CH_URL="${RUN_URL:-}" \
+                CH_STAGE="$failed_stage" CH_STEP="$first_failed_step" CH_TMP="$tmpj" \
+                python3 - <<'PYCH'
+          import json, os
+          e = os.environ
+          run = {
+              "id": int(e.get("CH_RUN_ID", "0") or "0"),
+              "run_attempt": int(e.get("CH_RUN_ATTEMPT", "1") or "1"),
+              "head_sha": e.get("CH_HEAD", ""),
+              "head_branch": e.get("CH_BRANCH", ""),
+              "path": ".github/workflows/onebot-release.yml",
+              "event": e.get("CH_EVENT", "schedule"),
+              "status": "completed",
+              "conclusion": "failure",
+              "html_url": e.get("CH_URL", ""),
+              "repository": {"full_name": e.get("CH_REPO", "")},
+              "head_repository": {"full_name": e.get("CH_REPO", "")},
+          }
+          json.dump(run, open(os.path.join(e["CH_TMP"], "conflict-run.json"), "w", encoding="utf-8"))
+          ev = {
+              "schemaVersion": 1,
+              "runId": str(run["id"]),
+              "runAttempt": run["run_attempt"],
+              "headSha": run["head_sha"],
+              "upstreamTag": e.get("CH_UP_TAG", ""),
+              "upstreamSha": e.get("CH_UP_SHA", ""),
+              "version": e.get("CH_VER", ""),
+              "channel": "stable",
+              "decision": "blocked",
+              "reason": "blocked",
+              "failedStage": e.get("CH_STAGE", ""),
+              "failedStep": e.get("CH_STEP", ""),
+          }
+          json.dump(ev, open(os.path.join(e["CH_TMP"], "conflict-evidence.json"), "w", encoding="utf-8"))
+          PYCH
+                node "$ch_script" --run "$tmpj/conflict-run.json" --evidence "$tmpj/conflict-evidence.json" \
+                  --log "$tmpj/verify.log" --out "$tmpj/conflict.json" --default-branch "${DEFAULT_BRANCH:-onebot/v1}" \
+                  > "$tmpj/conflict.stdout" 2> "$tmpj/conflict.stderr" || true
+                conflict_handoff_line=""
+                if [ -s "$tmpj/conflict.stdout" ]; then conflict_handoff_line="$(grep -a -m1 '^ONEBOT_CONFLICT_HANDOFF ' "$tmpj/conflict.stdout" 2>/dev/null || true)"; fi
+                if [ -f "$tmpj/conflict.json" ]; then
+                  eval "$(python3 - "$tmpj/conflict.json" <<'PYCH'
+          import json, shlex, sys
+          try:
+              r = json.load(open(sys.argv[1], encoding="utf-8"))
+          except Exception:
+              r = {}
+          det = r.get("conflictDetected") is True
+          dec = str(r.get("decision") or "refuse")
+          key = str(r.get("dedupeKey") or "") if det else ""
+          files = r.get("conflictFiles") if det and isinstance(r.get("conflictFiles"), list) else []
+          status = str(r.get("status") or "") if det else ""
+          print("conflict_detected=" + ("true" if det else "false"))
+          print("conflict_handoff=" + shlex.quote(dec))
+          print("conflict_dedupe_key=" + shlex.quote(key))
+          print("conflict_files_json=" + shlex.quote(json.dumps(files, ensure_ascii=False, separators=(",", ":"))))
+          print("conflict_status=" + shlex.quote(status))
+          PYCH
+                  )"
+                fi
+              fi
+            fi
+            if [ -n "${tmpj:-}" ] && [ -d "$tmpj" ]; then rm -rf "$tmpj"; fi
 
             if [ -n "$blocked" ]; then
               echo "### BLOCKED — nothing was published by this run"
@@ -2101,6 +2210,12 @@ jobs:
               echo "| version | \`${PATCH_VERSION:-${EXPECTED_VERSION:-n/a}}\` |"
               echo "| run link | ${RUN_URL:-n/a} |"
               echo "| failed job link | ${failed_job_url:-n/a} |"
+              if [ "$conflict_detected" = "true" ] || [ "$conflict_handoff" != "none" ]; then
+                echo "| conflict detected | \`$conflict_detected\` |"
+                echo "| conflict handoff | \`$conflict_handoff\` (status \`${conflict_status:-pending}\`, pending — nothing is dispatched here; #68 consumes this and dedupes by upstream sha) |"
+                echo "| conflict dedupe key (upstream sha) | \`${conflict_dedupe_key:-n/a}\` |"
+                echo "| conflict files | \`${conflict_files_json:-[]}\` |"
+              fi
               echo ""
               echo "- step names and links only: no log excerpts or environment values are included here"
             elif [ "${DEDUP_SKIP:-false}" = "true" ]; then
@@ -2211,6 +2326,9 @@ jobs:
           EV_VERSION="$version" EV_CHANNEL="${CHANNEL:-}" \
           EV_SLOT_DECISION="${SLOT_DECISION:-}" EV_SLOT="${SLOT:-}" EV_PRIMARY_RUN="${PRIMARY_RUN:-}" \
           EV_FAILED_STAGE="${failed_stage:-}" EV_FAILED_STEP="${first_failed_step:-}" EV_RUN_URL="${RUN_URL:-}" \
+          EV_CONFLICT_DETECTED="${conflict_detected:-false}" EV_CONFLICT_HANDOFF="${conflict_handoff:-none}" \
+          EV_CONFLICT_DEDUPE_KEY="${conflict_dedupe_key:-}" EV_CONFLICT_FILES_JSON="${conflict_files_json:-[]}" \
+          EV_CONFLICT_STATUS="${conflict_status:-}" \
           python3 - <<'PY'
           import json, os, sys
           try:
@@ -2222,6 +2340,12 @@ jobs:
               attempt = int(e.get("EV_RUN_ATTEMPT", "1") or "1")
           except Exception:
               attempt = 1
+          try:
+              cfiles = json.loads(e.get("EV_CONFLICT_FILES_JSON", "[]") or "[]")
+              if not isinstance(cfiles, list):
+                  cfiles = []
+          except Exception:
+              cfiles = []
           ev = {
               "schemaVersion": 1,
               "runId": str(e.get("EV_RUN_ID", "")),
@@ -2239,6 +2363,11 @@ jobs:
               "failedStage": e.get("EV_FAILED_STAGE", ""),
               "failedStep": e.get("EV_FAILED_STEP", ""),
               "runUrl": e.get("EV_RUN_URL", ""),
+              "conflictDetected": e.get("EV_CONFLICT_DETECTED", "") == "true",
+              "conflictHandoff": e.get("EV_CONFLICT_HANDOFF", "none") or "none",
+              "conflictDedupeKey": e.get("EV_CONFLICT_DEDUPE_KEY", ""),
+              "conflictFiles": cfiles,
+              "conflictStatus": e.get("EV_CONFLICT_STATUS", ""),
           }
           text = json.dumps(ev, ensure_ascii=False, separators=(",", ":"))
           with open("release-evidence/evidence.json", "w", encoding="utf-8", newline="\n") as fh:
@@ -2261,6 +2390,9 @@ jobs:
             cat release-evidence/evidence.json
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          # The conflict-handoff CLI line goes to the run LOG (stdout), not into
+          # the step summary markdown above.
+          if [ -n "${conflict_handoff_line:-}" ]; then echo "$conflict_handoff_line"; fi
 
       - name: Upload the machine-readable release evidence
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
