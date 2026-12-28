@@ -259,35 +259,148 @@ echo "curl: simulated 404 $url" >&2
 exit 22
 `;
 
-function publicBytes(ver) {
-  const zip = Buffer.from('fake-public-zip-' + ver, 'utf8');
-  const sha512 = crypto.createHash('sha512').update(zip).digest('base64');
-  const feed = `version: ${ver}\nfiles:\n  - url: alma-${ver}-win-x64.zip\n    sha512: ${sha512}\n    size: ${zip.length}\n    signature: test-signature\npath: latest.yml\nproduct: alma-native-onebot\n`;
-  return { zip, feed: Buffer.from(feed, 'utf8') };
+const TEST_KEYS = crypto.generateKeyPairSync('ed25519');
+const TEST_PUB_B64 = TEST_KEYS.publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('base64');
+const FEED_BASE_TEST = 'https://github.com/BAXUIE/alma/releases/latest/download/';
+
+const CRC_TABLE = (() => {
+  const t = new Int32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let c = i;
+    for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t[i] = c;
+  }
+  return t;
+})();
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+function makeStoreZip(entries) {
+  const chunks = [];
+  const central = [];
+  let offset = 0;
+  for (const e of entries) {
+    const nameBuf = Buffer.from(e.name, 'utf8');
+    const data = e.data ?? Buffer.alloc(0);
+    const crc = crc32(data);
+    const lh = Buffer.alloc(30);
+    lh.writeUInt32LE(0x04034b50, 0);
+    lh.writeUInt16LE(20, 4);
+    lh.writeUInt16LE(0, 6);
+    lh.writeUInt16LE(0, 8);
+    lh.writeUInt16LE(0, 10);
+    lh.writeUInt16LE(0x21, 12);
+    lh.writeUInt32LE(crc, 14);
+    lh.writeUInt32LE(data.length, 18);
+    lh.writeUInt32LE(data.length, 22);
+    lh.writeUInt16LE(nameBuf.length, 26);
+    lh.writeUInt16LE(0, 28);
+    chunks.push(lh, nameBuf, data);
+    const ch = Buffer.alloc(46);
+    ch.writeUInt32LE(0x02014b50, 0);
+    ch.writeUInt16LE(20, 4);
+    ch.writeUInt16LE(20, 6);
+    ch.writeUInt16LE(0, 8);
+    ch.writeUInt16LE(0, 10);
+    ch.writeUInt16LE(0, 12);
+    ch.writeUInt16LE(0x21, 14);
+    ch.writeUInt32LE(crc, 16);
+    ch.writeUInt32LE(data.length, 20);
+    ch.writeUInt32LE(data.length, 24);
+    ch.writeUInt16LE(nameBuf.length, 28);
+    ch.writeUInt16LE(0, 30);
+    ch.writeUInt16LE(0, 32);
+    ch.writeUInt16LE(0, 34);
+    ch.writeUInt16LE(0, 36);
+    ch.writeUInt32LE(e.name.endsWith('/') ? 0x10 : 0, 38);
+    ch.writeUInt32LE(offset, 42);
+    central.push(ch, nameBuf);
+    offset += lh.length + nameBuf.length + data.length;
+  }
+  const cd = Buffer.concat(central);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cd.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...chunks, cd, eocd]);
 }
 
-function writePublicFixtures(dir, ver, { brokenZipDigest = false, brokenFeed = false } = {}) {
-  const { zip, feed } = publicBytes(ver);
-  const feedOut = brokenFeed ? Buffer.from(feed.toString('utf8').replace(ver, ver + '.tampered'), 'utf8') : feed;
-  fs.writeFileSync(path.join(dir, 'pub-latest.yml'), feedOut);
-  fs.writeFileSync(path.join(dir, `pub-alma-${ver}-win-x64.zip`), zip);
+function appEntries({ version, feedBase, publicKey, mutate = null }) {
+  let entries = [
+    ['Alma/', Buffer.alloc(0)],
+    ['Alma/Alma.exe', Buffer.from('MZ fake Alma.exe onebot.enabled OneBot v11')],
+    ['Alma/app-update.yml', Buffer.from(
+      "provider: generic\n" +
+      `url: '${feedBase}'\n` +
+      'channel: latest\n' +
+      'product: alma-native-onebot\n' +
+      'source: fork\n' +
+      `publicKey: ${publicKey}\n`)],
+    ['Alma/alma-screen.exe', Buffer.from('screen')],
+    ['Alma/alma-server/VERSION', Buffer.from(`alma-server ${version}\nnode v22.24.0\nabi 127\nplatform windows/amd64\n`)],
+    ['Alma/alma-server/runtime/alma-server.exe', Buffer.from('runtime')],
+    ['Alma/alma-server/lib/server.mjs', Buffer.from(
+      `#!/usr/bin/env node\n// alma-version: ${version}\n` +
+      'const platforms=["telegram","discord","feishu","lark","dingtalk","weixin","onebot"];\n')],
+    ['Alma/alma-server/go/alma-server.exe', Buffer.from('... /api/onebot/status ... onebot-media ... OneBot ...')],
+    ['Alma/alma-server/resources/web/index.html', Buffer.from('<html></html>')],
+    ['Alma/alma-server/lib/node_modules/', Buffer.alloc(0)],
+    ['Alma/alma-server/lib/worker.worker.js', Buffer.from('worker')],
+  ];
+  if (mutate) entries = mutate(entries) || entries;
+  return entries;
+}
+
+function writePublicFixtures(dir, ver, opts = {}) {
+  const zipName = `alma-${ver}-win-x64.zip`;
+  const entries = appEntries({ version: ver, feedBase: FEED_BASE_TEST, publicKey: TEST_PUB_B64, mutate: opts.mutateEntries || null });
+  const zip = makeStoreZip(entries.map(([name, data]) => ({ name, data })));
+  const sha512 = crypto.createHash('sha512').update(zip).digest();
+  const signature = opts.badSignature
+    ? crypto.sign(null, Buffer.from('not-the-zip-digest'), TEST_KEYS.privateKey).toString('base64')
+    : crypto.sign(null, sha512, TEST_KEYS.privateKey).toString('base64');
+  let feedText = [
+    `version: ${ver}`,
+    'product: alma-native-onebot',
+    'files:',
+    `  - url: ${zipName}`,
+    `    sha512: ${sha512.toString('base64')}`,
+    `    size: ${zip.length}`,
+    `    signature: ${signature}`,
+    `path: ${zipName}`,
+    `sha512: ${sha512.toString('base64')}`,
+    "releaseDate: '2026-12-28T01:02:46.320Z'",
+    '',
+  ].join('\n');
+  if (opts.brokenFeed) feedText = feedText.replace(`version: ${ver}`, `version: ${ver}.tampered`);
+  const feed = Buffer.from(feedText, 'utf8');
+  fs.writeFileSync(path.join(dir, 'pub-latest.yml'), feed);
+  fs.writeFileSync(path.join(dir, `pub-${zipName}`), zip);
   const wrong = Buffer.from('not-the-public-zip', 'utf8');
-  const zipDigest = 'sha256:' + (brokenZipDigest ? crypto.createHash('sha256').update(wrong).digest('hex') : crypto.createHash('sha256').update(zip).digest('hex'));
+  const zipDigest = 'sha256:' + crypto.createHash('sha256').update(opts.brokenZipDigest ? wrong : zip).digest('hex');
   const rel = {
+    id: 1,
     tag_name: 'v' + ver,
     draft: false,
     prerelease: false,
     assets: [
-      { name: 'latest.yml', digest: 'sha256:' + crypto.createHash('sha256').update(feedOut).digest('hex') },
-      { name: `alma-${ver}-win-x64.zip`, digest: zipDigest },
+      { name: 'latest.yml', digest: 'sha256:' + crypto.createHash('sha256').update(feed).digest('hex') },
+      { name: zipName, digest: zipDigest },
       { name: 'SHA256SUMS.txt', digest: 'sha256:' + '9'.repeat(64) },
     ],
   };
   fs.writeFileSync(path.join(dir, `reltags-v${ver}.json`), JSON.stringify(rel), 'utf8');
-  fs.writeFileSync(path.join(dir, 'rel-latest.json'), JSON.stringify(rel), 'utf8');
+  const latestRel = opts.notLatest
+    ? { id: 2, tag_name: opts.notLatest, draft: false, prerelease: false, assets: [] }
+    : rel;
+  fs.writeFileSync(path.join(dir, 'rel-latest.json'), JSON.stringify(latestRel), 'utf8');
 }
 
-function runDedup({ event = 'schedule', schedule = '', slotRuns = [], failSlot = false, slotNow = '', runs = [], artifacts = {}, zips = {}, evidenceZips = {}, repoArtifacts = null, reuseRuns = {}, reuseJobs = {}, jobLogs = {}, upstreamTag = 'v0.4.3124', upstreamSha = UPSTREAM_SHA, failJobLogs = false, failArtifacts = false, publicBroken = false, failCurl = false, rollbackDenylist = null, failRuns = false, releases = PUBLISHED, failReleases = false, releaseView = null, compareStatus = null, inputs = null, failReleaseView = false } = {}) {
+function runDedup({ event = 'schedule', schedule = '', slotRuns = [], failSlot = false, slotNow = '', runs = [], artifacts = {}, zips = {}, evidenceZips = {}, repoArtifacts = null, reuseRuns = {}, reuseJobs = {}, jobLogs = {}, upstreamTag = 'v0.4.3124', upstreamSha = UPSTREAM_SHA, failJobLogs = false, failArtifacts = false, publicBroken = false, failCurl = false, badSignature = false, notLatest = null, failRuns = false, releases = PUBLISHED, failReleases = false, releaseView = null, compareStatus = null, inputs = null, failReleaseView = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wf-dedup-'));
   const bin = path.join(dir, 'bin');
   fs.mkdirSync(bin);
@@ -322,9 +435,6 @@ function runDedup({ event = 'schedule', schedule = '', slotRuns = [], failSlot =
   fs.mkdirSync(path.join(dir, 'bin'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'bin', 'curl'), FAKE_CURL.replace(/\r\n/g, '\n'), { mode: 0o755 });
   if (failCurl) fs.writeFileSync(path.join(dir, 'fail-curl'), '1');
-  if (rollbackDenylist !== null) {
-    fs.writeFileSync(path.join(dir, 'rollback-denylist.json'), JSON.stringify({ versions: rollbackDenylist }), 'utf8');
-  }
   const upNoV = upstreamTag.replace(/^v/, '');
   const defaultManifest = JSON.stringify({
     schema: 'alma-onebot-series/1',
@@ -353,7 +463,7 @@ function runDedup({ event = 'schedule', schedule = '', slotRuns = [], failSlot =
     if (m) vers.add(m[1]);
   }
   for (const ver of vers) {
-    writePublicFixtures(dir, ver, { brokenZipDigest: publicBroken === true || publicBroken === ver, brokenFeed: publicBroken === 'feed-' + ver });
+    writePublicFixtures(dir, ver, { brokenZipDigest: publicBroken === true || publicBroken === ver, brokenFeed: publicBroken === 'feed-' + ver, badSignature, notLatest });
   }
   fs.writeFileSync(path.join(dir, 'runs.tsv'),
     runs.map((r) => [r.id, r.head_sha ?? FORK_SHA, r.conclusion ?? 'success'].join('\t')).join('\n') + (runs.length ? '\n' : ''));
@@ -389,7 +499,9 @@ function runDedup({ event = 'schedule', schedule = '', slotRuns = [], failSlot =
     DEFAULT_BRANCH: 'onebot/v1',
     ONEBOT_GH_WRAPPER: bashExe(),
     ONEBOT_GH_SCRIPT: path.join(dir, 'bin', 'gh').replace(/\\/g, '/'),
-    FEED_BASE: 'https://example.invalid/releases/latest/download',
+    FEED_BASE: FEED_BASE_TEST,
+    PUBLIC_KEY: TEST_PUB_B64,
+    ALMA_UPDATE_PUBKEY: TEST_PUB_B64,
     UPSTREAM_SHA: upstreamSha,
     UPSTREAM_TAG: upstreamTag,
     WORKFLOW_FILE: 'onebot-release.yml',
@@ -2167,9 +2279,10 @@ test('wiring: reuse keeps release-recovery publish, the original verify-stable g
 // branch-head guard before writes, full acceptance hook, verify-conflict
 // empty-version evidence chain.
 // ---------------------------------------------------------------------------
-function runWorkflowStep(needle, { setup = null, env: extraEnv = {} } = {}) {
+function runWorkflowStep(needle, { setup = null, env: extraEnv = {}, stubRecovery = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wf-step-'));
-  const run = extractStepRun(needle);
+  let run = extractStepRun(needle);
+  run = run.split('$' + '{{ github.sha }}').join('c'.repeat(40));
   fs.writeFileSync(path.join(dir, 'step.sh'),
     'export PATH="$PWD/bin:$PATH"\n' + run + '\n', 'utf8');
   fs.mkdirSync(path.join(dir, 'bin'));
@@ -2178,6 +2291,15 @@ function runWorkflowStep(needle, { setup = null, env: extraEnv = {} } = {}) {
   const tr = path.join(dir, 'trusted', '.github', 'onebot');
   fs.mkdirSync(tr, { recursive: true });
   fs.copyFileSync(path.join(repoRoot, '.github', 'onebot', 'release.mjs'), path.join(tr, 'release.mjs'));
+  if (stubRecovery) {
+    fs.writeFileSync(path.join(tr, 'release-recovery.mjs'), `import fs from 'node:fs';
+const a = process.argv.slice(2);
+fs.writeFileSync(process.env.STUB_LOG, JSON.stringify(a));
+const i = a.indexOf('--json-out');
+if (i >= 0) fs.writeFileSync(a[i + 1], JSON.stringify({ ok: process.env.STUB_RB_OK === '1', outcome: process.env.STUB_RB_OK === '1' ? 'rolled-back' : 'failed' }));
+process.exit(process.env.STUB_RB_OK === '1' ? 0 : 1);
+`, 'utf8');
+  }
   // fixtures live in a separate dir so step redirections (e.g. > releases.json)
   // in the cwd can never truncate the fixtures the fake gh serves.
   const fix = path.join(dir, 'fixtures');
@@ -2189,7 +2311,11 @@ function runWorkflowStep(needle, { setup = null, env: extraEnv = {} } = {}) {
     GH_TOKEN: 'test-token',
     GITHUB_REPOSITORY: REPO,
     GITHUB_OUTPUT: path.join(dir, 'gh_output'),
-    FEED_BASE: 'https://example.invalid/releases/latest/download',
+    GITHUB_WORKSPACE: dir.replace(/\\/g, '/'),
+    STUB_LOG: path.join(fix, 'stub-args.json'),
+    FEED_BASE: FEED_BASE_TEST,
+    PUBLIC_KEY: TEST_PUB_B64,
+    ALMA_UPDATE_PUBKEY: TEST_PUB_B64,
     DEFAULT_BRANCH: 'onebot/v1',
     ...extraEnv,
   };
@@ -2197,16 +2323,14 @@ function runWorkflowStep(needle, { setup = null, env: extraEnv = {} } = {}) {
   const r = spawnSync(bashExe(), ['step.sh'], { cwd: dir, env, encoding: 'utf8' });
   const calls = fs.existsSync(path.join(fix, 'calls.log')) ? fs.readFileSync(path.join(fix, 'calls.log'), 'utf8') : '';
   const ghOut = fs.existsSync(path.join(dir, 'gh_output')) ? fs.readFileSync(path.join(dir, 'gh_output'), 'utf8') : '';
-  return { status: r.status, stdout: r.stdout || '', stderr: r.stderr || '', calls, ghOut };
+  return { status: r.status, stdout: r.stdout || '', stderr: r.stderr || '', calls, ghOut, fixtureDir: fix, workDir: dir };
 }
 
 test('dedup: public package re-verification failure blocks candidate AND input-equivalent skip (no false green)', () => {
-  // input-equivalent path
   let r = runEquivDedup({ publicBroken: true });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.out.skip, 'false', 'broken public package must never yield a green dedup skip');
   assert.match(r.out.reason, /REAL public package re-verification failed/);
-  // candidate-artifact path
   r = runDedup({
     runs: [{ id: '111' }], artifacts: { 111: [ART()] }, zips: { 501: manifest(UPSTREAM_SHA) },
     publicBroken: true,
@@ -2214,13 +2338,10 @@ test('dedup: public package re-verification failure blocks candidate AND input-e
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.out.skip, 'false');
   assert.match(r.out.reason, /REAL public package re-verification failed/);
-  // feed naming another version also fails
   r = runEquivDedup({ publicBroken: 'feed-0.4.3124-onebot.6' });
   assert.equal(r.out.skip, 'false');
-  // curl failure (public 404/403) also fails closed
   r = runEquivDedup({ failCurl: true });
   assert.equal(r.out.skip, 'false');
-  // catch-up skip_succeeded also re-verifies
   r = runDedup({
     schedule: BACKUP_A, slotNow: SLOT_NOW_A,
     slotRuns: [{ id: '7007', status: 'completed', conclusion: 'success' }],
@@ -2232,58 +2353,78 @@ test('dedup: public package re-verification failure blocks candidate AND input-e
   assert.match(r.out.reason, /REAL public package re-verification failed/);
 });
 
-test('dedup: a rolled-back version is on the denylist and is never dedup-skipped (nor re-promoted)', () => {
-  let r = runEquivDedup({ rollbackDenylist: ['0.4.3124-onebot.6'] });
+test('dedup: same-version skip requires a TRUSTED Ed25519 signature and the version must be the CURRENT latest (non-latest published same version is never auto-promoted)', () => {
+  // bad signature with an otherwise valid feed/digests => no skip
+  let r = runEquivDedup({ badSignature: true });
   assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.skip, 'false', 'a feed whose signature does not verify with ALMA_UPDATE_PUBKEY must not be accepted');
+  assert.match(r.out.reason, /REAL public package re-verification failed/);
+  // published release exists for the version but releases/latest is another (older) version => no skip / no promotion
+  r = runEquivDedup({ notLatest: 'v0.4.3123-onebot.6' });
   assert.equal(r.out.skip, 'false');
-  assert.match(r.out.reason, /rollback denylist/);
+  assert.match(r.out.reason, /REAL public package re-verification failed/);
+  // candidate-artifact path: non-latest also refuses
   r = runDedup({
     runs: [{ id: '111' }], artifacts: { 111: [ART()] }, zips: { 501: manifest(UPSTREAM_SHA) },
-    rollbackDenylist: ['0.4.3124-onebot.6'],
+    notLatest: 'v0.4.3123-onebot.6',
   });
   assert.equal(r.out.skip, 'false');
-  assert.match(r.out.reason, /rollback denylist/);
+  // catch-up skip_succeeded: non-latest also refuses
+  r = runDedup({
+    schedule: BACKUP_A, slotNow: SLOT_NOW_A,
+    slotRuns: [{ id: '7007', status: 'completed', conclusion: 'success' }],
+    notLatest: 'v0.4.3123-onebot.6',
+  });
+  assert.equal(r.out.skip, 'false');
 });
 
-test('gate: rolled-back same version refuses auto-promotion; without denylist verify-stable still reports already_published', () => {
+test('gate: verify-stable still reports already_published for the same version and refuses a newer published version (anti-rollback)', () => {
   const releases = [{ tagName: 'v0.4.3124-onebot.6', isDraft: false, isPrerelease: false }];
   let r = runWorkflowStep('Anti-rollback + same-version gate against published releases', {
     env: { TAG: 'v0.4.3124-onebot.6', VERSION: '0.4.3124-onebot.6' },
-    setup: (dir) => {
-      fs.writeFileSync(path.join(dir, 'releases.json'), JSON.stringify(releases), 'utf8');
-      fs.writeFileSync(path.join(dir, 'rollback-denylist.json'), JSON.stringify({ versions: ['0.4.3124-onebot.6'] }), 'utf8');
-    },
-  });
-  assert.notEqual(r.status, 0);
-  assert.match(r.stdout + r.stderr, /rolled-back version/);
-  assert.match(r.stdout + r.stderr, /never auto-promoted again/);
-  r = runWorkflowStep('Anti-rollback + same-version gate against published releases', {
-    env: { TAG: 'v0.4.3124-onebot.6', VERSION: '0.4.3124-onebot.6' },
-    setup: (dir) => {
-      fs.writeFileSync(path.join(dir, 'releases.json'), JSON.stringify(releases), 'utf8');
-    },
+    setup: (dir) => fs.writeFileSync(path.join(dir, 'releases.json'), JSON.stringify(releases), 'utf8'),
   });
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.ghOut, /already_published=true/);
-  assert.match(r.stdout + r.stderr, /rollback denylist: none/);
+  r = runWorkflowStep('Anti-rollback + same-version gate against published releases', {
+    env: { TAG: 'v0.4.3123-onebot.6', VERSION: '0.4.3123-onebot.6' },
+    setup: (dir) => fs.writeFileSync(path.join(dir, 'releases.json'), JSON.stringify(releases), 'utf8'),
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stdout + r.stderr, /anti-rollback/);
 });
 
-test('stable gate: same-version already published path re-verifies the real public package (fail => red)', () => {
+test('stable gate: same-version already published path re-verifies the real public package incl. trusted signature & latest (fail => red)', () => {
+  const baseEnv = { TAG: 'v0.4.3124-onebot.6', VERSION: '0.4.3124-onebot.6' };
   let r = runWorkflowStep('Re-verify the real public package (same version already published)', {
-    env: { TAG: 'v0.4.3124-onebot.6', VERSION: '0.4.3124-onebot.6' },
+    env: baseEnv,
     setup: (dir) => writePublicFixtures(dir, '0.4.3124-onebot.6'),
   });
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /real public package re-verified/);
+  assert.match(r.stdout, /real public package re-verified with the trusted key/);
+  assert.match(r.stdout + r.stderr, /signature verifies with the pinned public key/);
   r = runWorkflowStep('Re-verify the real public package (same version already published)', {
-    env: { TAG: 'v0.4.3124-onebot.6', VERSION: '0.4.3124-onebot.6' },
+    env: baseEnv,
     setup: (dir) => writePublicFixtures(dir, '0.4.3124-onebot.6', { brokenZipDigest: true }),
   });
   assert.notEqual(r.status, 0);
   assert.match(r.stderr + r.stdout, /::error title=public package re-verification::/);
   assert.match(r.stderr + r.stdout, /NOT green/);
   r = runWorkflowStep('Re-verify the real public package (same version already published)', {
-    env: { TAG: 'v0.4.3124-onebot.6', VERSION: '0.4.3124-onebot.6' },
+    env: baseEnv,
+    setup: (dir) => writePublicFixtures(dir, '0.4.3124-onebot.6', { badSignature: true }),
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr + r.stdout, /trusted Ed25519 signature/);
+  r = runWorkflowStep('Re-verify the real public package (same version already published)', {
+    env: baseEnv,
+    setup: (dir) => writePublicFixtures(dir, '0.4.3124-onebot.6', { notLatest: 'v0.4.3123-onebot.6' }),
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr + r.stdout, /NOT the current latest/);
+  assert.match(r.stderr + r.stdout, /never auto-promoted/);
+  r = runWorkflowStep('Re-verify the real public package (same version already published)', {
+    env: baseEnv,
     setup: (dir) => { fs.writeFileSync(path.join(dir, 'fail-curl'), '1'); },
   });
   assert.notEqual(r.status, 0);
@@ -2336,22 +2477,48 @@ test('summary: verify conflict with an empty version fills the evidence chain fr
   assert.match(r.raw, /"conflictHandoff":"handoff"/);
 });
 
-test('wiring: public re-verification, denylist, branch-head guard, full acceptance + rollback hook are wired without scope expansion', () => {
+test('wiring: public re-verification with trusted key, non-latest refusal, branch-head guard, in-job acceptance + rollback-latest hook (no denylist, no scope expansion)', () => {
   assert.match(DEDUP_SCRIPT, /verify_public_package\(\)/);
-  assert.match(DEDUP_SCRIPT, /releases\/tags\/\$tag/);
-  assert.match(DEDUP_SCRIPT, /rollback_denied\(\)/);
-  assert.match(DEDUP_SCRIPT, /rollback-denylist\.json\?ref=\$DEFAULT_BRANCH/);
-  assert.match(DEDUP_SCRIPT, /REAL public package re-verification failed/);
+  assert.match(DEDUP_SCRIPT, /pp_sig\.mjs/);
+  assert.match(DEDUP_SCRIPT, /Ed25519 signature does NOT verify with the trusted ALMA_UPDATE_PUBKEY/);
+  assert.match(DEDUP_SCRIPT, /releases\/latest/);
+  assert.match(DEDUP_SCRIPT, /NOT the current latest/);
+  assert.match(DEDUP_SCRIPT, /never auto-promoted or dedup-skipped/);
+  assert.doesNotMatch(DEDUP_SCRIPT, /rollback_denied|rollback-denylist/);
   const rs = jobBlock('release-stable');
+  assert.doesNotMatch(rs, /rollback-denylist|rollback_denied/);
   assert.match(rs, /Re-verify the real public package \(same version already published\)/);
   assert.match(rs, /Confirm the target is still the trusted default branch head/);
   assert.match(rs, /git\/ref\/heads\/\$DEFAULT_BRANCH/);
-  assert.match(rs, /contents\/\.github\/onebot\/rollback-denylist\.json\?ref=\$DEFAULT_BRANCH/);
+  // publish-stable: trusted key, feed base, json-out state file
+  assert.match(rs, /ALMA_UPDATE_PUBKEY: \$\{\{ needs\.preflight\.outputs\.public_key \}\}/);
+  assert.match(rs, /--public-key "\$ALMA_UPDATE_PUBKEY"/);
+  assert.match(rs, /--feed-base "\$FEED_BASE"/);
+  assert.match(rs, /--json-out "\$GITHUB_WORKSPACE\/release-recovery\.json"/);
+  assert.match(rs, /--target-sha "\$\{\{ github\.sha \}\}"/);
+  // in-job full acceptance mirrors the independent read-only acceptance checks
   assert.match(rs, /Full acceptance of the published package \(inside the publish job\)/);
   assert.match(rs, /release\.mjs verify-feed/);
-  assert.match(rs, /Rollback hook after a failed full acceptance \(#70 interface pending\)/);
-  assert.match(rs, /ROLLBACK REQUIRED/);
-  assert.match(rs, /nothing claims the release was rolled back/);
+  assert.match(rs, /PYPKG/);
+  assert.match(rs, /\/api\/onebot\/status/);
+  assert.match(rs, /alma-version: /);
+  assert.match(rs, /app-update\.yml %s does not match/);
+  // rollback hook calls rollback-latest ONLY for this run's published state and stays red
+  assert.match(rs, /id: publishedfeed/);
+  assert.match(rs, /Rollback hook after a failed post-publish check \(rollback-latest, this run's published state only\)/);
+  assert.match(rs, /if: failure\(\) && \(steps\.publishedfeed\.outcome == 'failure' \|\| steps\.accept\.outcome == 'failure'\)/);
+  assert.match(rs, /rollback-latest \\\n\s+--state "\$state" --feed-base "\$FEED_BASE"/);
+  assert.match(rs, /outcome" != "published"/);
+  assert.match(rs, /so rollback-latest is NOT called; the run stays RED/);
+  assert.match(rs, /The run stays RED/);
+  assert.doesNotMatch(rs, /interface pending/);
+  assert.doesNotMatch(rs, /nothing claims the release was rolled back/);
+  // release-recovery v2 (rollback-latest + public verify + previousStable) is present
+  const rr = fs.readFileSync(path.join(repoRoot, '.github', 'onebot', 'release-recovery.mjs'), 'utf8');
+  assert.match(rr, /rollback-latest --state/);
+  assert.match(rr, /previousStable/);
+  assert.match(rr, /--public-key/);
+  assert.match(rr, /--feed-base/);
   // no permission expansion: still exactly two contents: write jobs, no actions: write
   assert.equal([...wfText.matchAll(/^\s+contents:\s*write\s*$/gm)].length, 2);
   assert.doesNotMatch(wfText, /^\s+actions:\s*write\s*$/m);
@@ -2362,3 +2529,94 @@ test('wiring: public re-verification, denylist, branch-head guard, full acceptan
   assert.match(accWf, /post-release acceptance/);
   assert.match(accWf, /contents: read/);
 });
+
+test('joint drill (real extracted steps + offline gh + signed fixture): publish args, full acceptance pass/fail, rollback-latest only for this run\'s published state, always red', () => {
+  const envBase = {
+    TAG: 'v0.4.3124-onebot.6',
+    VERSION: '0.4.3124-onebot.6',
+  };
+  // 1) publish step passes the trusted key, feed base and state json-out to release-recovery v2
+  let r = runWorkflowStep('Publish the release as the latest Release (latest feed)', {
+    env: { ...envBase, STUB_RB_OK: '1', UPSTREAM_TAG: 'v0.4.3124', UPSTREAM_COMMIT: UPSTREAM_SHA, HEAD_SHA: 'c'.repeat(40), VERIFIED_TREE: 'd'.repeat(40), CANDIDATE_SHASUMS: 'x', ASSET_NAME: 'alma-x.zip', ASSET_SIZE: '1', FEED_NAME: 'latest.yml', FEED_SHA256: 'x', REUSE: 'false', REUSE_RUN: '', REUSE_ARTIFACT: '', REUSE_LINE: '', CHANNEL: 'stable', GITHUB_REF_NAME: 'onebot/v1', GITHUB_SHA: 'c'.repeat(40) },
+    stubRecovery: true,
+    setup: (dir) => {
+      fs.writeFileSync(path.join(dir, 'release-assets.txt'), 'x', 'utf8');
+      fs.mkdirSync(path.join(dir, '..', 'release-assets'), { recursive: true });
+    },
+  });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const pubArgs = JSON.parse(fs.readFileSync(path.join(r.fixtureDir, 'stub-args.json'), 'utf8'));
+  assert.equal(pubArgs[0], 'publish-stable');
+  assert.ok(pubArgs.includes('--public-key'));
+  assert.equal(pubArgs[pubArgs.indexOf('--public-key') + 1], TEST_PUB_B64);
+  assert.equal(pubArgs[pubArgs.indexOf('--feed-base') + 1], FEED_BASE_TEST);
+  assert.ok(pubArgs.includes('--json-out'));
+  assert.match(pubArgs[pubArgs.indexOf('--json-out') + 1], /release-recovery\.json$/);
+
+  // 2) full acceptance step: valid signed fixture passes; a package missing the OneBot markers fails (in rollback scope)
+  r = runWorkflowStep('Full acceptance of the published package (inside the publish job)', {
+    env: envBase,
+    setup: (dir) => writePublicFixtures(dir, '0.4.3124-onebot.6'),
+  });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /post-publish full acceptance passed/);
+  r = runWorkflowStep('Full acceptance of the published package (inside the publish job)', {
+    env: envBase,
+    setup: (dir) => writePublicFixtures(dir, '0.4.3124-onebot.6', {
+      mutateEntries: (entries) => entries.map(([n, d]) => (n === 'Alma/alma-server/go/alma-server.exe' ? [n, Buffer.from('no bridge marker here')] : [n, d])),
+    }),
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr + r.stdout, /::error title=post-publish full acceptance failed::/);
+  r = runWorkflowStep('Full acceptance of the published package (inside the publish job)', {
+    env: envBase,
+    setup: (dir) => writePublicFixtures(dir, '0.4.3124-onebot.6', { badSignature: true }),
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr + r.stdout, /verify-feed with the trusted public key/);
+
+  // 3) rollback hook: published state + later failure => rollback-latest --state release-recovery.json, stays RED
+  const mkState = (dir, outcome) => fs.writeFileSync(path.join(path.dirname(dir), 'release-recovery.json'),
+    JSON.stringify({ ok: outcome === 'published', outcome, release: { id: 7, tag: 'v0.4.3124-onebot.6' }, previousStable: { id: 6, tag: 'v0.4.3123-onebot.6' } }), 'utf8');
+  r = runWorkflowStep('Rollback hook after a failed post-publish check', {
+    env: { ...envBase, STUB_RB_OK: '1' },
+    stubRecovery: true,
+    setup: (dir, env) => {
+      mkState(dir, 'published');
+      env.STATE_FILE = (path.dirname(dir) + '/release-recovery.json').split(String.fromCharCode(92)).join('/');
+    },
+  });
+  assert.notEqual(r.status, 0, 'rollback hook must always stay red');
+  assert.match(r.stdout + r.stderr, /rolled back latest/);
+  assert.match(r.stdout + r.stderr, /The run stays RED/);
+  let rbArgs = JSON.parse(fs.readFileSync(path.join(r.fixtureDir, 'stub-args.json'), 'utf8'));
+  assert.equal(rbArgs[0], 'rollback-latest');
+  assert.ok(rbArgs.includes('--state'));
+  assert.match(rbArgs[rbArgs.indexOf('--state') + 1], /release-recovery\.json$/);
+  assert.equal(rbArgs[rbArgs.indexOf('--feed-base') + 1], FEED_BASE_TEST);
+  // rollback-latest failure also stays red and says so
+  r = runWorkflowStep('Rollback hook after a failed post-publish check', {
+    env: { ...envBase, STUB_RB_OK: '0' },
+    stubRecovery: true,
+    setup: (dir, env) => {
+      mkState(dir, 'published');
+      env.STATE_FILE = (path.dirname(dir) + '/release-recovery.json').split(String.fromCharCode(92)).join('/');
+    },
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stdout + r.stderr, /rollback-latest FAILED/);
+  // a run that did NOT publish (outcome != published) never calls rollback-latest, still red
+  r = runWorkflowStep('Rollback hook after a failed post-publish check', {
+    env: { ...envBase, STUB_RB_OK: '1' },
+    stubRecovery: true,
+    setup: (dir, env) => {
+      mkState(dir, 'already-published');
+      env.STATE_FILE = (path.dirname(dir) + '/release-recovery.json').split(String.fromCharCode(92)).join('/');
+    },
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stdout + r.stderr, /rollback skipped/);
+  assert.equal(fs.existsSync(path.join(r.fixtureDir, 'stub-args.json')), false, 'rollback-latest must not be called for a non-published outcome');
+});
+
+

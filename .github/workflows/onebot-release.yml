@@ -715,11 +715,30 @@ jobs:
           # the release must be a published non-prerelease one. Any failure
           # (network, 404/403, digest mismatch) => NOT re-verified => the
           # caller must not skip / not report green.
+          cat > "$tmp/pp_sig.mjs" <<'JSPP'
+          import fs from 'node:fs';
+          import crypto from 'node:crypto';
+          const j = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+          if (!j.publicKey || !j.signature || !j.sha512) {
+            console.error('no trusted public key, signature or sha512 in the public feed');
+            process.exit(1);
+          }
+          const pk = Buffer.from(String(j.publicKey).trim(), 'base64');
+          if (pk.length !== 32) { console.error('trusted public key is not a raw 32-byte Ed25519 key'); process.exit(1); }
+          const key = crypto.createPublicKey({
+            key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), pk]),
+            format: 'der', type: 'spki',
+          });
+          const ok = crypto.verify(null, Buffer.from(j.sha512, 'base64'), key, Buffer.from(j.signature, 'base64'));
+          if (!ok) console.error('Ed25519 signature does NOT verify with the trusted ALMA_UPDATE_PUBKEY');
+          process.exit(ok ? 0 : 1);
+          JSPP
           cat > "$tmp/pp_check.py" <<'PYPP'
           import base64, hashlib, json, re, sys
-          relp, feedp, zipp, tag, ver = sys.argv[1:6]
+          relp, latestp, feedp, zipp, tag, ver, pubkey, sigout = sys.argv[1:9]
           try:
               rel = json.load(open(relp, encoding="utf-8"))
+              latest = json.load(open(latestp, encoding="utf-8"))
               feedb = open(feedp, "rb").read()
               zb = open(zipp, "rb").read()
           except Exception as e:
@@ -727,10 +746,12 @@ jobs:
           feed = feedb.decode("utf-8", "replace")
           if rel.get("tag_name") != tag or rel.get("draft") is True or rel.get("prerelease") is True:
               print("public release metadata is not a published non-prerelease %s" % tag); sys.exit(1)
-          digests = {str(a.get("name") or ""): str(a.get("digest") or "") for a in (rel.get("assets") or []) if isinstance(a, dict)}
+          if latest.get("tag_name") != tag or latest.get("draft") is True or latest.get("prerelease") is True:
+              print("published release %s is NOT the current latest (latest is %r) — a published non-latest same version is never auto-promoted or dedup-skipped" % (tag, latest.get("tag_name"))); sys.exit(1)
+          digests = {str(a.get("name") or ""): str(a.get("digest") or "").lower() for a in (rel.get("assets") or []) if isinstance(a, dict)}
           zname = "alma-%s-win-x64.zip" % ver
           for nm, payload in (("latest.yml", feedb), (zname, zb)):
-              dg = digests.get(nm, "").lower()
+              dg = digests.get(nm, "")
               want = "sha256:" + hashlib.sha256(payload).hexdigest()
               if not dg or dg != want:
                   print("public %s sha256 does not match the release asset digest (api=%r want=%s)" % (nm, dg, want)); sys.exit(1)
@@ -745,59 +766,39 @@ jobs:
               print("feed url %r != %s" % (field("url"), zname)); sys.exit(1)
           if field("size") != str(len(zb)):
               print("feed size %r != %d" % (field("size"), len(zb))); sys.exit(1)
-          if field("sha512") != base64.b64encode(hashlib.sha512(zb).digest()).decode("ascii"):
+          sha512 = field("sha512")
+          if sha512 != base64.b64encode(hashlib.sha512(zb).digest()).decode("ascii"):
               print("feed sha512 does not match the public zip"); sys.exit(1)
-          if not field("signature"):
+          sig = field("signature")
+          if not sig:
               print("feed has no signature"); sys.exit(1)
+          if not pubkey:
+              print("trusted public key (ALMA_UPDATE_PUBKEY) is missing — cannot verify the signature"); sys.exit(1)
+          json.dump({"sha512": sha512, "signature": sig, "publicKey": pubkey}, open(sigout, "w", encoding="utf-8"))
           sys.exit(0)
           PYPP
           verify_public_package() {
-            local ver="$1" tag="v$1" d rc=0 feed="${FEED_BASE:-}"
-            [ -n "$ver" ] && [ -n "$feed" ] || return 1
+            local ver="$1" tag="v$1" d rc=0 pub="${PUBLIC_KEY:-}" feed="${FEED_BASE:-}"
+            feed="${feed%/}"
+            [ -n "$ver" ] && [ -n "$feed" ] && [ -n "$pub" ] || return 1
             d="$(mktemp -d)" || return 1
             if curl -fsSL --max-time 60 "$feed/latest.yml" -o "$d/latest.yml" 2>"$d/err" \
                && curl -fsSL --max-time 600 "$feed/alma-${ver}-win-x64.zip" -o "$d/alma-${ver}-win-x64.zip" 2>>"$d/err" \
                && gh api "repos/$THIS_REPO/releases/tags/$tag" > "$d/rel.json" 2>/dev/null \
-               && python3 "$tmp/pp_check.py" "$d/rel.json" "$d/latest.yml" "$d/alma-${ver}-win-x64.zip" "$tag" "$ver" > "$d/pp.out" 2>&1; then
+               && gh api "repos/$THIS_REPO/releases/latest" > "$d/latest.json" 2>/dev/null \
+               && python3 "$tmp/pp_check.py" "$d/rel.json" "$d/latest.json" "$d/latest.yml" "$d/alma-${ver}-win-x64.zip" "$tag" "$ver" "$pub" "$d/sig.json" > "$d/pp.out" 2>&1 \
+               && node "$tmp/pp_sig.mjs" "$d/sig.json" >> "$d/pp.out" 2>&1; then
               rc=0
             else
-              echo "dedup: public package re-verification failed for $ver: $(head -c 220 "$d/pp.out" 2>/dev/null | tr '\n' ' ')$(head -c 160 "$d/err" 2>/dev/null | tr '\n' ' ')" >&2
+              echo "dedup: public package re-verification failed for $ver: $(head -c 240 "$d/pp.out" 2>/dev/null | tr '\n' ' ')$(head -c 160 "$d/err" 2>/dev/null | tr '\n' ' ')" >&2
               rc=1
             fi
             rm -rf "$d"
             return $rc
           }
-          # A rolled-back version is never auto-promoted (nor dedup-skipped as
-          # if fine) again. The denylist lives on the trusted default branch
-          # (.github/onebot/rollback-denylist.json, {"versions":[...]}); absent
-          # file = nothing rolled back. Any unreadable non-404 answer fails
-          # closed for skip decisions.
-          rollback_denied() {
-            local ver="$1" body rc=1
-            body="$(mktemp)" || return 1
-            if gh api "repos/$THIS_REPO/contents/.github/onebot/rollback-denylist.json?ref=$DEFAULT_BRANCH" \
-                 -H "Accept: application/vnd.github.raw" > "$body" 2>/dev/null; then
-              python3 - "$body" "$ver" <<'PYRL'
-          import json, sys
-          try:
-              data = json.load(open(sys.argv[1], encoding="utf-8"))
-              vers = [str(x).lstrip("v") for x in (data.get("versions") or [])]
-          except Exception:
-              sys.exit(2)
-          sys.exit(0 if str(sys.argv[2]).lstrip("v") in vers else 1)
-          PYRL
-              rc=$?
-              [ "$rc" = "2" ] && rc=1
-            fi
-            rm -f "$body"
-            return $rc
-          }
-
           if [ "$slot_succeeded_pending" = "1" ] && [ "$skip" != "true" ]; then
             if [ -z "$expected_version" ]; then
               reason="catch-up: slot $slot_iso already succeeded (run $primary_run) but the expected version is unknown: rebuilding instead of skipping"
-            elif rollback_denied "$expected_version"; then
-              reason="catch-up: slot $slot_iso already succeeded but version $expected_version is on the rollback denylist — never dedup-skipped: rebuilding/refusing"
             elif verify_public_package "$expected_version"; then
               skip=true
               reason="catch-up skipped: slot $slot_iso already succeeded (run $primary_run) and the REAL public package for $expected_version was re-verified; nothing to catch up"
@@ -1236,8 +1237,6 @@ jobs:
                 if [ "$published" = "true" ]; then
                   if [ -z "$expected_version" ]; then
                     reason="candidate from run $run_id and a published release exist for $UPSTREAM_TAG, but the expected version is unknown: rebuilding"
-                  elif rollback_denied "$expected_version"; then
-                    reason="version $expected_version is on the rollback denylist — a rolled-back version is never re-promoted or dedup-skipped: rebuilding/refusing"
                   elif ! verify_public_package "$expected_version"; then
                     reason="published metadata for $UPSTREAM_TAG exists but the REAL public package re-verification failed: not skipping (no false green); rebuilding"
                   else
@@ -1334,9 +1333,7 @@ jobs:
               fp_head="$(fp_of "$FORK_SHA" || true)"
               if printf '%s' "$fp_rel" | grep -Eq '^[0-9a-f]{64}$' && [ "$fp_rel" = "$fp_head" ]; then
                 ver_equiv="${expected_tag#v}"
-                if rollback_denied "$ver_equiv"; then
-                  reason="version $ver_equiv is on the rollback denylist — a rolled-back version is never re-promoted or dedup-skipped: rebuilding/refusing"
-                elif ! verify_public_package "$ver_equiv"; then
+                                if ! verify_public_package "$ver_equiv"; then
                   reason="input-equivalent published release $expected_tag exists but the REAL public package re-verification failed: not skipping (no false green); rebuilding"
                 else
                   skip=true
@@ -2277,33 +2274,6 @@ jobs:
           VERSION: ${{ needs.verify.outputs.patch_version || needs.dedup.outputs.expected_version }}
         run: |
           set -euo pipefail
-          # A rolled-back version is never auto-promoted again: if the trusted
-          # default branch carries a rollback denylist naming this version, stop
-          # red before any publish write. Absent denylist file = none rolled back.
-          rl_file="$(mktemp)"
-          if gh api "repos/$GITHUB_REPOSITORY/contents/.github/onebot/rollback-denylist.json?ref=$DEFAULT_BRANCH" \
-               -H "Accept: application/vnd.github.raw" > "$rl_file" 2>/dev/null; then
-            rl_rc=0
-            python3 - "$rl_file" "$VERSION" <<'PYRL' || rl_rc=$?
-          import json, sys
-          try:
-              data = json.load(open(sys.argv[1], encoding="utf-8"))
-              vers = [str(x).lstrip("v") for x in (data.get("versions") or [])]
-          except Exception:
-              print("rollback-denylist.json is malformed — refusing to auto-promote", file=sys.stderr)
-              sys.exit(2)
-          sys.exit(0 if str(sys.argv[2]).lstrip("v") in vers else 1)
-          PYRL
-            if [ "$rl_rc" = "0" ] || [ "$rl_rc" = "2" ]; then
-              rm -f "$rl_file"
-              echo "::error title=rolled-back version::version $VERSION is on the rollback denylist of $DEFAULT_BRANCH (or the list is malformed) — a rolled-back version is never auto-promoted again; the previously published release stays; manual recovery only"
-              exit 1
-            fi
-            rm -f "$rl_file"
-          else
-            rm -f "$rl_file"
-            echo "rollback denylist: none for $DEFAULT_BRANCH (no rolled-back versions)"
-          fi
           # REST API, not `gh release list` (which hides drafts): drafts are
           # returned with draft=true and mapped to isDraft so verify-stable can
           # tell a leftover draft apart from a published release. Real API
@@ -2329,13 +2299,14 @@ jobs:
           TAG: ${{ needs.build.outputs.release_tag || needs.dedup.outputs.release_tag }}
           VERSION: ${{ needs.verify.outputs.patch_version || needs.dedup.outputs.expected_version }}
           FEED_BASE: ${{ needs.preflight.outputs.feed_base }}
+          PUBLIC_KEY: ${{ needs.preflight.outputs.public_key }}
         run: |
           set -euo pipefail
           die() { echo "::error title=public package re-verification::$1"; exit 1; }
           d="$(mktemp -d)"
-          curl -fsSL --max-time 60 "$FEED_BASE/latest.yml" -o "$d/latest.yml" 2>"$d/err" \
+          curl -fsSL --max-time 60 "${FEED_BASE%/}/latest.yml" -o "$d/latest.yml" 2>"$d/err" \
             || die "public $FEED_BASE/latest.yml not downloadable: $(tail -c 200 "$d/err" 2>/dev/null | tr '\n' ' ')"
-          curl -fsSL --max-time 600 "$FEED_BASE/alma-$VERSION-win-x64.zip" -o "$d/alma-$VERSION-win-x64.zip" 2>>"$d/err" \
+          curl -fsSL --max-time 600 "${FEED_BASE%/}/alma-$VERSION-win-x64.zip" -o "$d/alma-$VERSION-win-x64.zip" 2>>"$d/err" \
             || die "public zip not downloadable: $(tail -c 200 "$d/err" 2>/dev/null | tr '\n' ' ')"
           gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > "$d/rel.json" 2>/dev/null \
             || die "release $TAG cannot be read back"
@@ -2352,7 +2323,7 @@ jobs:
           if rel.get("tag_name") != tag or rel.get("draft") is True or rel.get("prerelease") is True:
               print("release metadata is not published non-prerelease %s" % tag); sys.exit(1)
           if latest.get("tag_name") != tag or latest.get("draft") is True or latest.get("prerelease") is True:
-              print("releases/latest is %r, not %s" % (latest.get("tag_name"), tag)); sys.exit(1)
+              print("published release %s is NOT the current latest (latest is %r) — a published non-latest same version is never auto-promoted" % (tag, latest.get("tag_name"))); sys.exit(1)
           digests = {str(a.get("name") or ""): str(a.get("digest") or "").lower() for a in (rel.get("assets") or []) if isinstance(a, dict)}
           zname = "alma-%s-win-x64.zip" % ver
           for nm, payload in (("latest.yml", feedb), (zname, zb)):
@@ -2373,7 +2344,11 @@ jobs:
               print("feed has no signature"); sys.exit(1)
           sys.exit(0)
           PYPP
-          echo "same version already published — real public package re-verified: $TAG ($VERSION) public latest.yml + zip match the release digests and feed; latest release is $TAG"
+          node trusted/.github/onebot/release.mjs verify-feed \
+            --dir "$d" --feed latest.yml --version "$VERSION" \
+            --feed-url "$FEED_BASE" --public-key "$PUBLIC_KEY" \
+            || die "trusted Ed25519 signature / app-update.yml / version check failed for the published package"
+          echo "same version already published — real public package re-verified with the trusted key: $TAG ($VERSION) public latest.yml + zip match the release digests, feed, signature; latest release is $TAG"
 
       # 403 risk guard: before ANY publish write, confirm the target is still
       # the trusted default branch head. If the branch moved, abort and keep
@@ -2412,7 +2387,8 @@ jobs:
           FEED_SHA256: ${{ needs.build.outputs.feed_sha256 }}
           REUSE_RUN: ${{ needs.dedup.outputs.reuse_run }}
           REUSE_ARTIFACT: ${{ needs.dedup.outputs.reuse_artifact }}
-          FEED_BASE: ${{ github.server_url }}/${{ github.repository }}/releases/latest/download
+          ALMA_UPDATE_PUBKEY: ${{ needs.preflight.outputs.public_key }}
+          FEED_BASE: ${{ needs.preflight.outputs.feed_base }}
         run: |
           set -euo pipefail
           notes="$(mktemp)"
@@ -2472,11 +2448,14 @@ jobs:
             --assets-dir release-assets \
             --tag "$TAG" --version "$VERSION" \
             --title "OneBot fork $VERSION" \
+            --public-key "$ALMA_UPDATE_PUBKEY" \
+            --feed-base "$FEED_BASE" \
             --target-sha "${{ github.sha }}" \
             --json-out "$GITHUB_WORKSPACE/release-recovery.json"
           echo "::notice title=stable released::release $TAG published as the latest Release (release-recovery.mjs); the latest feed now serves $FEED_NAME"
 
       - name: Verify the published latest feed serves these exact bytes
+        id: publishedfeed
         if: steps.gate.outputs.already_published != 'true'
         shell: bash
         env:
@@ -2527,8 +2506,8 @@ jobs:
       # it is). Downloads the REAL public latest.yml + zip and verifies feed
       # consistency, release digests, latest tag, and the Ed25519 signature /
       # app-update.yml / version via release.mjs verify-feed with the trusted
-      # public key. A failure here is red and hands the release to the #70
-      # rollback hook (interface pending).
+      # public key. A failure here is red and hands this run's published
+      # release to the rollback-latest hook below.
       - name: Full acceptance of the published package (inside the publish job)
         id: accept
         if: steps.gate.outputs.already_published != 'true'
@@ -2543,9 +2522,9 @@ jobs:
           set -euo pipefail
           die() { echo "::error title=post-publish full acceptance failed::$1"; exit 1; }
           d="$(mktemp -d)"
-          curl -fsSL --max-time 60 "$FEED_BASE/latest.yml" -o "$d/latest.yml" 2>"$d/err" \
+          curl -fsSL --max-time 60 "${FEED_BASE%/}/latest.yml" -o "$d/latest.yml" 2>"$d/err" \
             || die "public latest.yml not downloadable: $(tail -c 200 "$d/err" 2>/dev/null | tr '\n' ' ')"
-          curl -fsSL --max-time 600 "$FEED_BASE/alma-$VERSION-win-x64.zip" -o "$d/alma-$VERSION-win-x64.zip" 2>>"$d/err" \
+          curl -fsSL --max-time 600 "${FEED_BASE%/}/alma-$VERSION-win-x64.zip" -o "$d/alma-$VERSION-win-x64.zip" 2>>"$d/err" \
             || die "public zip not downloadable: $(tail -c 200 "$d/err" 2>/dev/null | tr '\n' ' ')"
           gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > "$d/rel.json" 2>/dev/null \
             || die "release $TAG cannot be read back"
@@ -2585,21 +2564,84 @@ jobs:
             --dir "$d" --feed latest.yml --version "$VERSION" \
             --feed-url "$FEED_BASE" --public-key "$PUBLIC_KEY" \
             || die "signed feed / zip / app-update.yml / version failed verify-feed with the trusted public key"
+          # Same key checks the independent read-only acceptance workflow runs:
+          # package inner version, OneBot markers, app-update.yml source/key/feed
+          # and the -onebot.N suffix — inside the write job, so a failure here is
+          # inside the rollback-latest scope.
+          python3 - "$d/alma-$VERSION-win-x64.zip" "$VERSION" "$FEED_BASE" "$PUBLIC_KEY" <<'PYPKG' \
+            || die "package inner checks failed (version / OneBot markers / app-update.yml / trusted key)"
+          import re, sys, zipfile
+          zp, ver, feed_base, pub = sys.argv[1:5]
+          if not re.match(r"^[0-9]+\.[0-9]+\.[0-9]+-onebot\.[0-9]+$", ver):
+              print("version %r has no -onebot.N suffix" % ver); sys.exit(1)
+          with zipfile.ZipFile(zp) as z:
+              names = z.namelist()
+              tops = {n.split("/", 1)[0] for n in names}
+              if tops != {"Alma"}:
+                  print("zip must have exactly one top-level Alma/ directory, got %r" % sorted(tops)); sys.exit(1)
+              need = ["Alma/Alma.exe", "Alma/app-update.yml", "Alma/alma-server/VERSION",
+                      "Alma/alma-server/lib/server.mjs", "Alma/alma-server/go/alma-server.exe"]
+              for n in need:
+                  if n not in names:
+                      print("missing %s" % n); sys.exit(1)
+              vtxt = z.read("Alma/alma-server/VERSION").decode("utf-8", "replace")
+              if ver not in vtxt:
+                  print("alma-server/VERSION does not carry %s" % ver); sys.exit(1)
+              srv = z.read("Alma/alma-server/lib/server.mjs").decode("utf-8", "replace")
+              if ("alma-version: " + ver) not in srv or "onebot" not in srv:
+                  print("server.mjs version/OneBot marker missing"); sys.exit(1)
+              go = z.read("Alma/alma-server/go/alma-server.exe").decode("utf-8", "replace")
+              if "OneBot" not in go or "/api/onebot/status" not in go:
+                  print("Go bridge OneBot markers missing"); sys.exit(1)
+              au = z.read("Alma/app-update.yml").decode("utf-8", "replace")
+              for k, v in (("product", "alma-native-onebot"), ("source", "fork"), ("publicKey", pub)):
+                  if (k + ": " + v) not in au:
+                      print("app-update.yml %s does not match %s" % (k, v)); sys.exit(1)
+              if feed_base not in au:
+                  print("app-update.yml url is not this feed (%s)" % feed_base); sys.exit(1)
+          sys.exit(0)
+          PYPKG
           echo "post-publish full acceptance passed for $TAG ($VERSION): public feed+zip digests, latest tag, Ed25519 signature and package contents verified"
 
-      # #70 rollback hook: interface not delivered yet. While pending this step
-      # stays RED and says so; it never claims the failed release was rolled
-      # back. When #70 delivers the interface, the rollback call is wired here.
-      - name: Rollback hook after a failed full acceptance (#70 interface pending)
-        if: failure() && steps.accept.outcome == 'failure'
+      # Rollback hook: only when THIS run's publish-stable actually published
+      # (state outcome == "published") and a later post-publish check failed,
+      # call rollback-latest with the same state file. The step ALWAYS stays
+      # red (exit 1) — a rollback never turns the run green.
+      - name: Rollback hook after a failed post-publish check (rollback-latest, this run's published state only)
+        if: failure() && (steps.publishedfeed.outcome == 'failure' || steps.accept.outcome == 'failure')
         shell: bash
         env:
-          ACCEPT_OUTCOME: ${{ steps.accept.outcome }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FEED_BASE: ${{ needs.preflight.outputs.feed_base }}
+          ALMA_UPDATE_PUBKEY: ${{ needs.preflight.outputs.public_key }}
+          STATE_FILE: ${{ github.workspace }}/release-recovery.json
           TAG: ${{ needs.build.outputs.release_tag || needs.dedup.outputs.release_tag }}
           VERSION: ${{ needs.verify.outputs.patch_version || needs.dedup.outputs.expected_version }}
         run: |
-          set -euo pipefail
-          echo "::error title=post-publish full acceptance failed::ROLLBACK REQUIRED for $TAG ($VERSION): full acceptance of the published package failed; rollback interface from #70 is not connected yet — this step stays red, nothing claims the release was rolled back"
+          set -uo pipefail
+          state="$STATE_FILE"
+          outcome=""
+          if [ -f "$state" ]; then
+            outcome="$(python3 - "$state" <<'PYST'
+          import json, sys
+          try:
+              print(str(json.load(open(sys.argv[1], encoding="utf-8")).get("outcome") or ""))
+          except Exception:
+              print("")
+          PYST
+          )" || outcome=""
+          fi
+          if [ "$outcome" != "published" ]; then
+            echo "::error title=rollback skipped::a post-publish check failed, but release-recovery.json outcome is '${outcome:-missing}' — this run did not publish a release, so rollback-latest is NOT called; the run stays RED"
+            exit 1
+          fi
+          rb_out="$GITHUB_WORKSPACE/release-rollback.json"
+          if node trusted/.github/onebot/release-recovery.mjs rollback-latest \
+               --state "$state" --feed-base "$FEED_BASE" --json-out "$rb_out"; then
+            echo "::error title=rolled back latest::a post-publish check failed after this run published; rollback-latest restored the previous stable as latest (state $rb_out). The run stays RED."
+          else
+            echo "::error title=rollback-latest FAILED::a post-publish check failed and rollback-latest did not succeed — manual action required; the run stays RED."
+          fi
           exit 1
 
 
