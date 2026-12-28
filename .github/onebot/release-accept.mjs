@@ -619,7 +619,16 @@ async function main() {
       }
       bad('run conclusion', `${conclusion}${failed.length ? ' — failed job(s): ' + failed.join('; ') : ''}`);
       ctx.state = 'failure';
-      ctx.reason = `the release workflow run concluded ${conclusion}${failed.length ? ' — failed job(s): ' + failed.join('; ') : ''}; nothing published by this run is accepted, the previously published release stays latest`;
+      let latestNow = '';
+      try {
+        const l = ghJson(['api', `repos/${repo}/releases/latest`]);
+        latestNow = l && l.tag_name
+          ? `; current releases/latest is ${l.tag_name}#${l.id} — the previous release is NOT assumed to still be latest`
+          : '; releases/latest is empty — the previous release is NOT assumed to still be latest';
+      } catch {
+        latestNow = '; releases/latest could not be read — the previous release is NOT assumed to still be latest';
+      }
+      ctx.reason = `the release workflow run concluded ${conclusion}${failed.length ? ' — failed job(s): ' + failed.join('; ') : ''}; nothing published by this run is accepted${latestNow}`;
       refuse(ctx.reason);
     }
 

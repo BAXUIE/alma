@@ -1060,7 +1060,8 @@ async function restorePrevious({ api, repo, published, previous, getWithRetry, w
     rb.reason = 'releases/latest is empty — refusing to guess what to restore';
     return rb;
   }
-  const isOurs = String(lat.id) === String(published.id) || lat.tag_name === published.tag;
+  const targetOk = !published.targetSha || String(lat.target_commitish || '').toLowerCase() === String(published.targetSha).toLowerCase();
+  const isOurs = String(lat.id) === String(published.id) && targetOk;
   if (!isOurs) {
     if (previous && lat.tag_name === previous.tag && (previous.id == null || String(lat.id) === String(previous.id))) {
       rb.ok = true;
@@ -1070,7 +1071,7 @@ async function restorePrevious({ api, repo, published, previous, getWithRetry, w
       return rb;
     }
     rb.outcome = 'refused';
-    rb.reason = `releases/latest is ${lat.tag_name}#${lat.id} — neither this run's ${published.tag}#${published.id} nor the previous stable ${previous ? previous.tag : '(none)'} (concurrent change); not rolling back`;
+    rb.reason = `releases/latest is ${lat.tag_name}#${lat.id} (target ${lat.target_commitish || 'n/a'}) — not provably this run's ${published.tag}#${published.id}${published.targetSha ? `@${published.targetSha.slice(0, 12)}` : ''} (id + target required) and not the previous stable ${previous ? previous.tag : '(none)'} (concurrent change); not rolling back`;
     return rb;
   }
   if (!previous || previous.id == null || !previous.tag) {
@@ -1121,14 +1122,18 @@ async function restorePrevious({ api, repo, published, previous, getWithRetry, w
   rb.attempted = true;
   const w = await writeAndReconcile(
     'rollback-set-latest',
-    () => api.writeJson('PATCH', `repos/${repo}/releases/${previous.id}`, { make_latest: 'true' }),
+    () => api.writeJson('PATCH', `repos/${repo}/releases/${previous.id}`, {
+      make_latest: 'true',
+      tag_name: previous.tag,
+      ...(previous.targetCommitish ? { target_commitish: previous.targetCommitish } : {}),
+    }),
     async () => {
       const l = await readLatest(api, repo);
       if (!l.ok) return l;
       if (l.latest && String(l.latest.id) === String(previous.id) && l.latest.tag_name === previous.tag) {
         return { ok: true, value: l.latest };
       }
-      return { ok: false, kind: 'error', transient: true, message: `releases/latest is ${l.latest ? l.latest.tag_name : 'none'}, not ${previous.tag}` };
+      return { ok: false, kind: 'error', transient: true, message: `releases/latest is ${l.latest ? `${l.latest.tag_name}#${l.latest.id}` : 'none'}, not ${previous.tag}#${previous.id}` };
     },
   );
   if (!w.ok) {
@@ -1408,11 +1413,18 @@ export async function publishStableRelease(opts = {}) {
     if (needTitle || needBody) {
       const patched = await writeAndReconcile(
         'update-draft-meta',
-        () => api.writeJson('PATCH', `repos/${repo}/releases/${release.id}`, { name: title, body: notesBody }),
+        () => api.writeJson('PATCH', `repos/${repo}/releases/${release.id}`, {
+          name: title,
+          body: notesBody,
+          tag_name: tag,
+          target_commitish: targetSha,
+        }),
         async () => {
           const r = await readReleaseById(api, repo, release.id);
           if (!r.ok) return r;
-          return { ok: String(r.release.name || '') === title && String(r.release.body || '') === notesBody, value: r.release, transient: true };
+          const metaOk = String(r.release.name || '') === title && String(r.release.body || '') === notesBody;
+          const idOk = String(r.release.tag_name || '') === tag && String(r.release.target_commitish || '').toLowerCase() === String(targetSha).toLowerCase();
+          return { ok: metaOk && idOk, value: r.release, transient: true };
         },
       );
       if (!patched.ok) return fail('update-draft-meta', patched.kind, patched);
@@ -1554,28 +1566,124 @@ export async function publishStableRelease(opts = {}) {
   }
   result.previousStable = previousStable;
 
+  // ---- 5d. verify by ID + tag + target the release we are about to publish --
+  {
+    const pre = await getWithRetry('pre-publish-check', async () => {
+      const r = await readReleaseById(api, repo, release.id);
+      if (!r.ok) return r;
+      const rel = r.release;
+      if (!rel) return { ok: false, kind: 'not-found', transient: false, message: `release id ${release.id} not found before publish` };
+      const pr = [];
+      if (String(rel.id) !== String(release.id)) pr.push(`id ${rel.id} != ${release.id}`);
+      if (String(rel.tag_name || '') !== tag) pr.push(`tag_name is ${JSON.stringify(rel.tag_name)}, expected ${tag}`);
+      if (rel.draft !== true) pr.push('release is no longer a draft');
+      if (String(rel.target_commitish || '').toLowerCase() !== String(targetSha).toLowerCase()) {
+        pr.push(`target_commitish ${rel.target_commitish} != ${targetSha}`);
+      }
+      if (pr.length) return { ok: false, kind: 'target-mismatch', transient: false, message: `refusing to publish release id ${release.id}: ${pr.join('; ')}` };
+      return { ok: true, value: rel };
+    });
+    if (!pre.ok) return fail('pre-publish-check', pre.kind, pre);
+    release = pre.value;
+  }
+
   // ---- 6. publish (draft -> latest published release) -----------------------
+  // GitHub PATCH /releases/:id resets fields that are omitted from the body
+  // (an observed publish without tag_name turned the release into
+  // untagged-*). Always send tag_name + target_commitish explicitly.
   const pub = await writeAndReconcile(
     'publish',
-    () => api.writeJson('PATCH', `repos/${repo}/releases/${release.id}`, { draft: false, make_latest: 'true' }),
+    () => api.writeJson('PATCH', `repos/${repo}/releases/${release.id}`, {
+      draft: false,
+      make_latest: 'true',
+      tag_name: tag,
+      target_commitish: targetSha,
+    }),
     async () => {
       const r = await readReleaseById(api, repo, release.id);
       if (!r.ok) return r;
-      return { ok: r.release.draft === false, value: r.release, transient: true };
+      const rel = r.release;
+      const tagOk = String(rel.tag_name || '') === tag;
+      const targetOk = String(rel.target_commitish || '').toLowerCase() === String(targetSha).toLowerCase();
+      return { ok: rel.draft === false && tagOk && targetOk, value: rel, transient: true };
     },
   );
-  if (!pub.ok) return fail('publish', pub.kind, pub);
+  if (!pub.ok) {
+    // publish may have landed with a drifted tag/target: restore the previous
+    // latest ONLY when releases/latest is provably this run's release by
+    // ID + target (never overwrite anybody else's release). Everything that
+    // still needs the tmp dir must run BEFORE finish() removes it.
+    const cur = await readLatest(api, repo);
+    const ours = cur.ok && cur.latest
+      && String(cur.latest.id) === String(release.id)
+      && String(cur.latest.target_commitish || '').toLowerCase() === String(targetSha).toLowerCase();
+    let rb = null;
+    if (ours) {
+      rb = await restorePrevious({
+        api,
+        repo,
+        published: { id: release.id, tag, targetSha },
+        previous: previousStable,
+        getWithRetry,
+        writeAndReconcile,
+        note,
+        verifyPreviousPublic: (prev) => verifyPreviousPublicFeed({ feedBase, allowLocalHttp, verifyBackoffMs, sleep, previous: prev }),
+      });
+      result.rollback = rb;
+    }
+    const diag = await diagnose('publish', pub.kind, pub);
+    diag.rollback = rb;
+    result.kind = pub.kind;
+    result.failedAt = 'publish';
+    result.diagnostics = diag;
+    note('publish', `FAILED (${pub.kind}): ${pub.message || ''} — rollback ${rb ? rb.outcome : 'not-attempted'}`);
+    return finish(false, 'failed', { kind: pub.kind, failedAt: 'publish', diagnostics: diag, rollback: rb });
+  }
   release = pub.value || release;
   note('publish', `release ${tag} is now published as latest${pub.reconciledAfterFailure ? ' — reconciled after a failed/timed-out response' : ''}`);
 
-  // ---- 7. confirm /releases/latest is this release --------------------------
+  // ---- 7. confirm /releases/latest is this release (by ID + target) ---------
+  // A tag drift on this run's own release does not change WHO it is: the
+  // release id + target_commitish identify it. Another release (different id,
+  // even with the same tag) is never treated as ours and never overwritten.
   const latestFinal = await getWithRetry('verify-latest', async () => {
     const l = await readLatest(api, repo);
     if (!l.ok) return l;
-    if (l.latest && l.latest.tag_name === tag) return { ok: true, value: l.latest };
-    return { ok: false, kind: 'error', transient: true, message: `releases/latest is ${l.latest ? l.latest.tag_name : 'none'}, not ${tag}` };
+    const lat = l.latest;
+    if (!lat) return { ok: false, kind: 'error', transient: true, message: 'releases/latest is empty' };
+    const idMatch = String(lat.id) === String(release.id);
+    const targetMatch = String(lat.target_commitish || '').toLowerCase() === String(targetSha).toLowerCase();
+    if (idMatch && targetMatch) {
+      if (lat.tag_name !== tag) {
+        note('verify-latest', `tag drifted: releases/latest id ${lat.id} has tag ${JSON.stringify(lat.tag_name)} (expected ${tag}); identity confirmed by release id + target ${targetSha.slice(0, 12)}`);
+      }
+      return { ok: true, value: lat };
+    }
+    if (idMatch) {
+      return { ok: false, kind: 'published-mismatch', transient: false, message: `releases/latest id ${lat.id} is this run's release but its target ${lat.target_commitish} != ${targetSha} — refusing to claim it` };
+    }
+    return { ok: false, kind: 'error', transient: true, message: `releases/latest is ${lat.tag_name}#${lat.id}, not this run's release ${tag}#${release.id}` };
   });
   if (!latestFinal.ok) return fail('verify-latest', latestFinal.kind, latestFinal);
+  if (String(latestFinal.value.tag_name || '') !== tag) {
+    const drifted = latestFinal.value;
+    note('verify-latest', `tag drifted after publish: releases/latest id ${drifted.id} carries tag ${JSON.stringify(drifted.tag_name)} (expected ${tag}); identity confirmed by release id + target ${targetSha.slice(0, 12)} — restoring the trusted previous latest`);
+    const rb = await restorePrevious({
+      api,
+      repo,
+      published: { id: release.id, tag, targetSha },
+      previous: previousStable,
+      getWithRetry,
+      writeAndReconcile,
+      note,
+      verifyPreviousPublic: (prev) => verifyPreviousPublicFeed({ feedBase, allowLocalHttp, verifyBackoffMs, sleep, previous: prev }),
+    });
+    result.rollback = rb;
+    const diag = await diagnose('verify-latest', 'tag-drifted', { message: `releases/latest id ${drifted.id} tag drifted to ${JSON.stringify(drifted.tag_name)} (expected ${tag})` });
+    diag.rollback = rb;
+    note('verify-latest', `FAILED (tag-drifted): release id ${drifted.id} tag is ${JSON.stringify(drifted.tag_name)} — rollback ${rb.outcome}${rb.ok ? '' : ` (${rb.reason})`}`);
+    return finish(false, 'failed', { kind: 'tag-drifted', failedAt: 'verify-latest', diagnostics: diag, rollback: rb });
+  }
 
   // ---- 8. public verification in this same job: full download + signature + feed
   const publicVerify = await (async () => {
@@ -1607,7 +1715,7 @@ export async function publishStableRelease(opts = {}) {
     const rb = await restorePrevious({
       api,
       repo,
-      published: { id: release.id, tag: release.tag_name },
+      published: { id: release.id, tag: release.tag_name, targetSha },
       previous: previousStable,
       getWithRetry,
       writeAndReconcile,
@@ -1697,7 +1805,7 @@ export async function rollbackLatest(opts = {}) {
       message: `state is not a successful publish-stable result (ok=${state && state.ok}, outcome=${state && state.outcome}) — nothing was published by that run, refusing to roll back`,
     });
   }
-  const published = { id: state.release.id, tag: state.release.tag };
+  const published = { id: state.release.id, tag: state.release.tag, targetSha: state.targetSha ?? null };
   const previous = state.previousStable || null;
   result.published = published;
   result.previousStable = previous;

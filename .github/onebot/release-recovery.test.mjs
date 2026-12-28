@@ -200,6 +200,10 @@ if (op === 'list') {
   out = state.releases;
 } else if (op === 'latest') {
   const r = state.releases.find((x) => x.tag_name === state.latest && x.draft === false);
+  if (r && scenario.forceTagDriftOnVerifyLatest && r.tag_name === scenario.forceTagDriftOnVerifyLatest) {
+    r.tag_name = 'untagged-' + r.id + 'drift';
+    state.latest = r.tag_name;
+  }
   if (r) out = r; else notFound = true;
 } else if (op === 'branch') {
   const br = p.replace(/^repos\/[^/]+\/[^/]+\/branches\//, '');
@@ -239,8 +243,25 @@ if (op === 'list') {
   else {
     if (typeof reqBody.name === 'string') r.name = reqBody.name;
     if (typeof reqBody.body === 'string') r.body = reqBody.body;
+    if (typeof reqBody.tag_name === 'string') r.tag_name = reqBody.tag_name;
+    if (typeof reqBody.target_commitish === 'string') r.target_commitish = reqBody.target_commitish;
+    // GitHub PATCH /releases/:id: fields omitted from the body are reset.
+    // Observed in the wild: publishing a draft without tag_name turned the
+    // release into untagged-*. This scenario flag reproduces that.
+    if (scenario.githubResetMissingFields) {
+      if (typeof reqBody.tag_name !== 'string') r.tag_name = 'untagged-' + r.id + 'reset';
+      if (typeof reqBody.target_commitish !== 'string') r.target_commitish = '';
+    }
+    if (op === 'publish' && scenario.forceTagDriftOnPublish) {
+      r.tag_name = 'untagged-' + r.id + 'forced';
+    }
     if (reqBody.draft === false) r.draft = false;
     if (reqBody.make_latest === 'true') state.latest = r.tag_name;
+    if (op === 'publish' && scenario.hijackLatestAfterPublish) {
+      const jr = scenario.hijackRelease || { id: 77, tag_name: 'v9.9.9-other', name: 'other', body: '', draft: false, prerelease: false, target_commitish: 'deadbeef', assets: [] };
+      if (!findById(jr.id)) state.releases.push(jr);
+      state.latest = jr.tag_name;
+    }
     out = r;
   }
 } else if (op === 'delete-asset') {
@@ -1289,4 +1310,115 @@ test('310MB asset streams to the upload_url host without buffering the file in m
   assert.equal(got.clen, String(wantSize));
   assert.ok(got.chunks > 1000, `streamed in chunks (${got.chunks})`);
   assert.ok(line.peakMB < 220, `rss stayed bounded (${line.peakMB} MB) for a 310 MB upload`);
+});
+
+// ---------------------------------------------------------------------------
+// targeted regressions (2026-12-28 incident: run 52257934651 published id
+// 500444310 as untagged-*, verify-latest failed, previous latest not restored)
+// ---------------------------------------------------------------------------
+test('regression: every draft/publish PATCH explicitly keeps tag_name + target_commitish (fake GitHub resets omitted fields to untagged-*)', async () => {
+  const w = await writeWorld({ scenario: { githubResetMissingFields: true } });
+  const out = await runCli(w);
+  assert.equal(out.status, 0, out.stderr + out.stdout);
+  assert.equal(out.result.outcome, 'published');
+  const st = w.state();
+  const rel = st.releases.find((x) => x.id === out.result.release.id);
+  assert.equal(rel.tag_name, TAG, 'the published release keeps its tag (no untagged-* reset)');
+  assert.equal(rel.target_commitish, TARGET);
+  assert.equal(rel.draft, false);
+  assert.equal(st.latest, TAG);
+  const patches = st.calls.filter((c) => c.op === 'edit' || c.op === 'publish' || c.op === 'set-latest');
+  assert.ok(patches.length >= 1, 'PATCH calls recorded');
+  for (const c of patches) {
+    assert.equal(c.body.tag_name, TAG, `PATCH ${c.op} must send tag_name`);
+    assert.equal(c.body.target_commitish, TARGET, `PATCH ${c.op} must send target_commitish`);
+  }
+  // pre-publish identity check happened before the publish PATCH
+  const ops = st.calls.map((c) => c.op);
+  assert.ok(ops.indexOf('get-release') < ops.indexOf('publish'));
+});
+
+test('regression: tag drift on publish is detected by release ID + target and restores the trusted previous latest (previous PATCH also keeps its tag)', async () => {
+  const w = await writeWorld({ scenario: { githubResetMissingFields: true, forceTagDriftOnPublish: true } });
+  const out = await runCli(w);
+  assert.notEqual(out.status, 0, 'a drifted publish must not be green');
+  assert.ok(out.result, 'no RESULT line; stderr=' + out.stderr + ' stdout=' + out.stdout);
+  assert.equal(out.result.ok, false, out.stderr + out.stdout);
+  assert.equal(out.result.failedAt, 'publish');
+  const rb = out.result.rollback;
+  assert.ok(rb, 'rollback attempted');
+  assert.equal(rb.outcome, 'restored', JSON.stringify(rb));
+  const st = w.state();
+  assert.equal(st.latest, OLD_TAG, 'previous stable is latest again');
+  const old = st.releases.find((x) => x.id === 1);
+  assert.equal(old.tag_name, OLD_TAG, 'previous release tag untouched (rollback PATCH sent tag_name)');
+  assert.equal(old.target_commitish, OLD_SHA);
+  const ours = st.releases.find((x) => x.tag_name === 'untagged-100forced');
+  assert.ok(ours, 'the drifted release itself is left in place, not deleted');
+  assert.notEqual(ours.draft, true);
+});
+
+test('regression: tag drift after publish is tolerated for identity (id + target) but restores the trusted previous latest', async () => {
+  const w = await writeWorld({ scenario: { githubResetMissingFields: true, forceTagDriftOnVerifyLatest: TAG } });
+  const out = await runCli(w);
+  assert.notEqual(out.status, 0);
+  assert.equal(out.result.ok, false);
+  assert.equal(out.result.failedAt, 'verify-latest');
+  assert.equal(out.result.kind, 'tag-drifted');
+  assert.equal(out.result.rollback.outcome, 'restored', JSON.stringify(out.result.rollback));
+  const st = w.state();
+  assert.equal(st.latest, OLD_TAG);
+  assert.equal(st.releases.find((x) => x.id === 1).tag_name, OLD_TAG);
+});
+
+test('regression: a concurrent release that is NOT this run\'s id+target is never overwritten and never rolled back over', async () => {
+  const other = { id: 77, tag_name: 'v9.9.9-other', name: 'other', body: '', draft: false, prerelease: false, target_commitish: 'deadbeef', assets: [] };
+  const w = await writeWorld({ scenario: { hijackLatestAfterPublish: true, hijackRelease: other } });
+  const out = await runCli(w);
+  assert.notEqual(out.status, 0);
+  assert.equal(out.result.ok, false);
+  assert.equal(out.result.failedAt, 'verify-latest');
+  assert.ok(out.result.rollback == null, 'no rollback for another release: ' + JSON.stringify(out.result.rollback));
+  const st = w.state();
+  assert.equal(st.latest, 'v9.9.9-other', 'the other release stays latest');
+  assert.equal(st.releases.find((x) => x.id === 77).tag_name, 'v9.9.9-other');
+  assert.equal(st.calls.filter((c) => c.op === 'publish' || c.op === 'set-latest').every((c) => !c.path.endsWith('/77')), true, 'no write touched the other release');
+});
+
+test('regression: rollback-latest restores when latest is this run\'s release by id+target even if its tag drifted; a same-tag different-id release is refused', async () => {
+  const w = await writeWorld({ scenario: { githubResetMissingFields: true } });
+  const out = await runCli(w);
+  assert.equal(out.status, 0, out.stderr);
+  const stateFile = path.join(w.dir, 'result.json');
+  // simulate: our published release's tag drifted to untagged-100, still latest
+  let st = w.state();
+  const ours = st.releases.find((x) => x.id === out.result.release.id);
+  ours.tag_name = 'untagged-' + ours.id;
+  st.latest = ours.tag_name;
+  fs.writeFileSync(w.statePath, JSON.stringify(st), 'utf8');
+  const rb = await runRollbackCli(w, stateFile);
+  assert.equal(rb.status, 0, rb.stderr + rb.stdout);
+  assert.equal(rb.result.outcome, 'rolled-back', JSON.stringify(rb.result.rollback || rb.result));
+  st = w.state();
+  assert.equal(st.latest, OLD_TAG);
+  assert.equal(st.releases.find((x) => x.id === 1).tag_name, OLD_TAG);
+
+  // now: a DIFFERENT release carries the same tag as this run's published tag
+  const w2 = await writeWorld({ scenario: { githubResetMissingFields: true } });
+  const out2 = await runCli(w2);
+  assert.equal(out2.status, 0, out2.stderr);
+  const stateFile2 = path.join(w2.dir, 'result.json');
+  let st2 = w2.state();
+  const our2 = st2.releases.find((x) => x.id === out2.result.release.id);
+  our2.tag_name = 'untagged-' + our2.id;
+  const impostor = { id: 88, tag_name: TAG, name: 'not ours', body: '', draft: false, prerelease: false, target_commitish: TARGET, assets: [] };
+  st2.releases.push(impostor);
+  st2.latest = TAG;
+  fs.writeFileSync(w2.statePath, JSON.stringify(st2), 'utf8');
+  const rb2 = await runRollbackCli(w2, stateFile2);
+  assert.notEqual(rb2.status, 0);
+  assert.equal((rb2.result.rollback || {}).outcome, 'refused', JSON.stringify(rb2.result));
+  st2 = w2.state();
+  assert.equal(st2.latest, TAG, 'the impostor latest is not touched');
+  assert.equal(st2.releases.find((x) => x.id === 88).tag_name, TAG);
 });
