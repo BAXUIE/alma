@@ -13,6 +13,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -74,6 +75,21 @@ const FAKE_GH = `#!/usr/bin/env bash
 echo "$*" >> "$CASE_DIR/calls.log"
 args="$*"
 case "$args" in
+  *"repos/BAXUIE/alma/releases/tags/"*)
+    tag="\${args##*/releases/tags/}"; tag="\${tag%% *}"
+    if [ -f "$CASE_DIR/fail-reltag" ]; then echo "gh: simulated release tag failure" >&2; exit 1; fi
+    cat "$CASE_DIR/reltags-$tag.json" 2>/dev/null || exit 1
+    ;;
+  *"repos/BAXUIE/alma/releases/latest"*)
+    if [ -f "$CASE_DIR/fail-rel-latest" ]; then echo "gh: simulated latest release failure" >&2; exit 1; fi
+    cat "$CASE_DIR/rel-latest.json" 2>/dev/null || exit 1
+    ;;
+  *"contents/.github/onebot/rollback-denylist.json?ref="*)
+    cat "$CASE_DIR/rollback-denylist.json" 2>/dev/null || exit 1
+    ;;
+  *"repos/BAXUIE/alma/git/ref/heads/"*)
+    cat "$CASE_DIR/refhead.txt" 2>/dev/null || exit 1
+    ;;
   *"/actions/jobs/"*"/logs"*)
     jid="\${args#*actions/jobs/}"; jid="\${jid%%/*}"
     if [ -f "$CASE_DIR/fail-joblogs" ]; then echo "gh: simulated job log 403" >&2; exit 1; fi
@@ -224,7 +240,54 @@ function slotEvidence(stdout) {
   return JSON.parse(line.slice('ONEBOT_SLOT_EVIDENCE '.length));
 }
 
-function runDedup({ event = 'schedule', schedule = '', slotRuns = [], failSlot = false, slotNow = '', runs = [], artifacts = {}, zips = {}, evidenceZips = {}, repoArtifacts = null, reuseRuns = {}, reuseJobs = {}, jobLogs = {}, upstreamTag = 'v0.4.3124', upstreamSha = UPSTREAM_SHA, failJobLogs = false, failArtifacts = false, failRuns = false, releases = PUBLISHED, failReleases = false, releaseView = null, compareStatus = null, inputs = null, failReleaseView = false } = {}) {
+const FAKE_CURL = `#!/usr/bin/env bash
+echo "curl $*" >> "$CASE_DIR/curl.log"
+out=""
+url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    --max-time) shift 2 ;;
+    -fsSL|-f|-s|-L|-fsSL) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+base="\${url##*/}"
+if [ -f "$CASE_DIR/fail-curl" ]; then echo "curl: simulated 404" >&2; exit 22; fi
+if [ -f "$CASE_DIR/pub-$base" ]; then cat "$CASE_DIR/pub-$base" > "$out"; exit 0; fi
+echo "curl: simulated 404 $url" >&2
+exit 22
+`;
+
+function publicBytes(ver) {
+  const zip = Buffer.from('fake-public-zip-' + ver, 'utf8');
+  const sha512 = crypto.createHash('sha512').update(zip).digest('base64');
+  const feed = `version: ${ver}\nfiles:\n  - url: alma-${ver}-win-x64.zip\n    sha512: ${sha512}\n    size: ${zip.length}\n    signature: test-signature\npath: latest.yml\nproduct: alma-native-onebot\n`;
+  return { zip, feed: Buffer.from(feed, 'utf8') };
+}
+
+function writePublicFixtures(dir, ver, { brokenZipDigest = false, brokenFeed = false } = {}) {
+  const { zip, feed } = publicBytes(ver);
+  const feedOut = brokenFeed ? Buffer.from(feed.toString('utf8').replace(ver, ver + '.tampered'), 'utf8') : feed;
+  fs.writeFileSync(path.join(dir, 'pub-latest.yml'), feedOut);
+  fs.writeFileSync(path.join(dir, `pub-alma-${ver}-win-x64.zip`), zip);
+  const wrong = Buffer.from('not-the-public-zip', 'utf8');
+  const zipDigest = 'sha256:' + (brokenZipDigest ? crypto.createHash('sha256').update(wrong).digest('hex') : crypto.createHash('sha256').update(zip).digest('hex'));
+  const rel = {
+    tag_name: 'v' + ver,
+    draft: false,
+    prerelease: false,
+    assets: [
+      { name: 'latest.yml', digest: 'sha256:' + crypto.createHash('sha256').update(feedOut).digest('hex') },
+      { name: `alma-${ver}-win-x64.zip`, digest: zipDigest },
+      { name: 'SHA256SUMS.txt', digest: 'sha256:' + '9'.repeat(64) },
+    ],
+  };
+  fs.writeFileSync(path.join(dir, `reltags-v${ver}.json`), JSON.stringify(rel), 'utf8');
+  fs.writeFileSync(path.join(dir, 'rel-latest.json'), JSON.stringify(rel), 'utf8');
+}
+
+function runDedup({ event = 'schedule', schedule = '', slotRuns = [], failSlot = false, slotNow = '', runs = [], artifacts = {}, zips = {}, evidenceZips = {}, repoArtifacts = null, reuseRuns = {}, reuseJobs = {}, jobLogs = {}, upstreamTag = 'v0.4.3124', upstreamSha = UPSTREAM_SHA, failJobLogs = false, failArtifacts = false, publicBroken = false, failCurl = false, rollbackDenylist = null, failRuns = false, releases = PUBLISHED, failReleases = false, releaseView = null, compareStatus = null, inputs = null, failReleaseView = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wf-dedup-'));
   const bin = path.join(dir, 'bin');
   fs.mkdirSync(bin);
@@ -255,6 +318,43 @@ function runDedup({ event = 'schedule', schedule = '', slotRuns = [], failSlot =
   for (const [artId, ev] of Object.entries(evidenceZips)) makeEvidenceZip(dir, `art-${artId}.zip`, typeof ev === 'string' ? ev : JSON.stringify(ev));
   if (failJobLogs) fs.writeFileSync(path.join(dir, 'fail-joblogs'), '1');
   if (failArtifacts) fs.writeFileSync(path.join(dir, 'fail-artifacts'), '1');
+  // fake curl + real public package fixtures for every expected version
+  fs.mkdirSync(path.join(dir, 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'bin', 'curl'), FAKE_CURL.replace(/\r\n/g, '\n'), { mode: 0o755 });
+  if (failCurl) fs.writeFileSync(path.join(dir, 'fail-curl'), '1');
+  if (rollbackDenylist !== null) {
+    fs.writeFileSync(path.join(dir, 'rollback-denylist.json'), JSON.stringify({ versions: rollbackDenylist }), 'utf8');
+  }
+  const upNoV = upstreamTag.replace(/^v/, '');
+  const defaultManifest = JSON.stringify({
+    schema: 'alma-onebot-series/1',
+    patchVersion: `${upNoV}-onebot.6`,
+    patchBaseVersion: upNoV,
+    baseTag: upstreamTag,
+    finalTree: '46b272d802c782e0198fcfce1907649bafc020d6',
+  });
+  const defaultManifestPath = path.join(dir, `in-manifest-${FORK_SHA}.json`);
+  if (!fs.existsSync(defaultManifestPath)) fs.writeFileSync(defaultManifestPath, defaultManifest, 'utf8');
+  const vers = new Set();
+  for (const spec of Object.values(inputs || {})) {
+    if (spec && spec.manifest) {
+      try {
+        const m = JSON.parse(spec.manifest);
+        const full = String(m.patchVersion || '');
+        const base = String(m.patchBaseVersion || '');
+        if (full && base && full.startsWith(base) && full !== base) vers.add(upNoV + full.slice(base.length));
+        else if (full) vers.add(full.replace(/^v/, ''));
+      } catch {}
+    }
+  }
+  vers.add(`${upNoV}-onebot.6`);
+  for (const r of releases || []) {
+    const m = String(r.tagName || '').match(/^(?:v)?(\d+\.\d+\.\d+-onebot\.\d+)/);
+    if (m) vers.add(m[1]);
+  }
+  for (const ver of vers) {
+    writePublicFixtures(dir, ver, { brokenZipDigest: publicBroken === true || publicBroken === ver, brokenFeed: publicBroken === 'feed-' + ver });
+  }
   fs.writeFileSync(path.join(dir, 'runs.tsv'),
     runs.map((r) => [r.id, r.head_sha ?? FORK_SHA, r.conclusion ?? 'success'].join('\t')).join('\n') + (runs.length ? '\n' : ''));
   for (const [runId, arts] of Object.entries(artifacts)) {
@@ -289,6 +389,7 @@ function runDedup({ event = 'schedule', schedule = '', slotRuns = [], failSlot =
     DEFAULT_BRANCH: 'onebot/v1',
     ONEBOT_GH_WRAPPER: bashExe(),
     ONEBOT_GH_SCRIPT: path.join(dir, 'bin', 'gh').replace(/\\/g, '/'),
+    FEED_BASE: 'https://example.invalid/releases/latest/download',
     UPSTREAM_SHA: upstreamSha,
     UPSTREAM_TAG: upstreamTag,
     WORKFLOW_FILE: 'onebot-release.yml',
@@ -1047,6 +1148,10 @@ const SUMMARY_SCRIPT = extractStepRun('Write the run summary');
 const SUMMARY_FAKE_GH = `#!/usr/bin/env bash
 set -u
 case "$*" in
+  *"contents/.github/onebot/series-manifest.json?ref="*)
+    cat "$SUMMARY_CASE/manifest.json" 2>/dev/null || exit 1
+    exit 0
+    ;;
   *"/actions/jobs/"*"/logs"*)
     if [ -f "$SUMMARY_CASE/fail-verify-log" ]; then echo "gh: simulated log fetch failure" >&2; exit 1; fi
     cat "$SUMMARY_CASE/verify.log" 2>/dev/null || exit 1
@@ -1067,7 +1172,7 @@ function summaryJob(name, conclusion, steps = [], htmlUrl = '') {
   };
 }
 
-function runSummary(overrides = {}, { jobs = { total_count: 0, jobs: [] }, failJobs = false, verifyLog = null, failVerifyLog = false } = {}) {
+function runSummary(overrides = {}, { jobs = { total_count: 0, jobs: [] }, failJobs = false, verifyLog = null, failVerifyLog = false, manifest = null } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wf-sum-'));
   fs.writeFileSync(path.join(dir, 'summary.sh'), SUMMARY_SCRIPT + '\n', 'utf8');
   fs.mkdirSync(path.join(dir, 'bin'));
@@ -1079,6 +1184,7 @@ function runSummary(overrides = {}, { jobs = { total_count: 0, jobs: [] }, failJ
   fs.mkdirSync(path.dirname(chDst), { recursive: true });
   fs.copyFileSync(path.join(repoRoot, '.github', 'onebot', 'conflict-handoff.mjs'), chDst);
   if (verifyLog !== null) fs.writeFileSync(path.join(dir, 'verify.log'), verifyLog, 'utf8');
+  if (manifest !== null) fs.writeFileSync(path.join(dir, 'manifest.json'), typeof manifest === 'string' ? manifest : JSON.stringify(manifest), 'utf8');
   if (failVerifyLog) fs.writeFileSync(path.join(dir, 'fail-verify-log'), '1');
   fs.writeFileSync(path.join(dir, 'case.sh'), '#!/usr/bin/env bash\nexport PATH="$PWD/bin:$PATH"\nbash ./summary.sh\n', 'utf8');
   const env = {
@@ -2053,4 +2159,206 @@ test('wiring: reuse keeps release-recovery publish, the original verify-stable g
   assert.match(DEDUP_SCRIPT, /permission error \(HTTP 403\/401\)/);
   assert.ok(DEDUP_SCRIPT.indexOf('reuse_candidates.py') < DEDUP_SCRIPT.indexOf('# 1) Successful runs'));
   assert.match(jobBlock('summary'), /REUSE: \$\{\{ needs\.dedup\.outputs\.reuse \}\}/);
+});
+
+
+// ---------------------------------------------------------------------------
+// Public-package re-verification (no false green), rollback denylist,
+// branch-head guard before writes, full acceptance hook, verify-conflict
+// empty-version evidence chain.
+// ---------------------------------------------------------------------------
+function runWorkflowStep(needle, { setup = null, env: extraEnv = {} } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wf-step-'));
+  const run = extractStepRun(needle);
+  fs.writeFileSync(path.join(dir, 'step.sh'),
+    'export PATH="$PWD/bin:$PATH"\n' + run + '\n', 'utf8');
+  fs.mkdirSync(path.join(dir, 'bin'));
+  fs.writeFileSync(path.join(dir, 'bin', 'gh'), FAKE_GH.replace(/\r\n/g, '\n'), { mode: 0o755 });
+  fs.writeFileSync(path.join(dir, 'bin', 'curl'), FAKE_CURL.replace(/\r\n/g, '\n'), { mode: 0o755 });
+  const tr = path.join(dir, 'trusted', '.github', 'onebot');
+  fs.mkdirSync(tr, { recursive: true });
+  fs.copyFileSync(path.join(repoRoot, '.github', 'onebot', 'release.mjs'), path.join(tr, 'release.mjs'));
+  // fixtures live in a separate dir so step redirections (e.g. > releases.json)
+  // in the cwd can never truncate the fixtures the fake gh serves.
+  const fix = path.join(dir, 'fixtures');
+  fs.mkdirSync(fix, { recursive: true });
+  const env = {
+    ...process.env,
+    CASE_DIR: fix.replace(/\\/g, '/'),
+    SUMMARY_CASE: fix.replace(/\\/g, '/'),
+    GH_TOKEN: 'test-token',
+    GITHUB_REPOSITORY: REPO,
+    GITHUB_OUTPUT: path.join(dir, 'gh_output'),
+    FEED_BASE: 'https://example.invalid/releases/latest/download',
+    DEFAULT_BRANCH: 'onebot/v1',
+    ...extraEnv,
+  };
+  if (setup) setup(fix, env);
+  const r = spawnSync(bashExe(), ['step.sh'], { cwd: dir, env, encoding: 'utf8' });
+  const calls = fs.existsSync(path.join(fix, 'calls.log')) ? fs.readFileSync(path.join(fix, 'calls.log'), 'utf8') : '';
+  const ghOut = fs.existsSync(path.join(dir, 'gh_output')) ? fs.readFileSync(path.join(dir, 'gh_output'), 'utf8') : '';
+  return { status: r.status, stdout: r.stdout || '', stderr: r.stderr || '', calls, ghOut };
+}
+
+test('dedup: public package re-verification failure blocks candidate AND input-equivalent skip (no false green)', () => {
+  // input-equivalent path
+  let r = runEquivDedup({ publicBroken: true });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.skip, 'false', 'broken public package must never yield a green dedup skip');
+  assert.match(r.out.reason, /REAL public package re-verification failed/);
+  // candidate-artifact path
+  r = runDedup({
+    runs: [{ id: '111' }], artifacts: { 111: [ART()] }, zips: { 501: manifest(UPSTREAM_SHA) },
+    publicBroken: true,
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.skip, 'false');
+  assert.match(r.out.reason, /REAL public package re-verification failed/);
+  // feed naming another version also fails
+  r = runEquivDedup({ publicBroken: 'feed-0.4.3124-onebot.6' });
+  assert.equal(r.out.skip, 'false');
+  // curl failure (public 404/403) also fails closed
+  r = runEquivDedup({ failCurl: true });
+  assert.equal(r.out.skip, 'false');
+  // catch-up skip_succeeded also re-verifies
+  r = runDedup({
+    schedule: BACKUP_A, slotNow: SLOT_NOW_A,
+    slotRuns: [{ id: '7007', status: 'completed', conclusion: 'success' }],
+    publicBroken: true,
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.slot_decision, 'skip_succeeded');
+  assert.equal(r.out.skip, 'false');
+  assert.match(r.out.reason, /REAL public package re-verification failed/);
+});
+
+test('dedup: a rolled-back version is on the denylist and is never dedup-skipped (nor re-promoted)', () => {
+  let r = runEquivDedup({ rollbackDenylist: ['0.4.3124-onebot.6'] });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.skip, 'false');
+  assert.match(r.out.reason, /rollback denylist/);
+  r = runDedup({
+    runs: [{ id: '111' }], artifacts: { 111: [ART()] }, zips: { 501: manifest(UPSTREAM_SHA) },
+    rollbackDenylist: ['0.4.3124-onebot.6'],
+  });
+  assert.equal(r.out.skip, 'false');
+  assert.match(r.out.reason, /rollback denylist/);
+});
+
+test('gate: rolled-back same version refuses auto-promotion; without denylist verify-stable still reports already_published', () => {
+  const releases = [{ tagName: 'v0.4.3124-onebot.6', isDraft: false, isPrerelease: false }];
+  let r = runWorkflowStep('Anti-rollback + same-version gate against published releases', {
+    env: { TAG: 'v0.4.3124-onebot.6', VERSION: '0.4.3124-onebot.6' },
+    setup: (dir) => {
+      fs.writeFileSync(path.join(dir, 'releases.json'), JSON.stringify(releases), 'utf8');
+      fs.writeFileSync(path.join(dir, 'rollback-denylist.json'), JSON.stringify({ versions: ['0.4.3124-onebot.6'] }), 'utf8');
+    },
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stdout + r.stderr, /rolled-back version/);
+  assert.match(r.stdout + r.stderr, /never auto-promoted again/);
+  r = runWorkflowStep('Anti-rollback + same-version gate against published releases', {
+    env: { TAG: 'v0.4.3124-onebot.6', VERSION: '0.4.3124-onebot.6' },
+    setup: (dir) => {
+      fs.writeFileSync(path.join(dir, 'releases.json'), JSON.stringify(releases), 'utf8');
+    },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.ghOut, /already_published=true/);
+  assert.match(r.stdout + r.stderr, /rollback denylist: none/);
+});
+
+test('stable gate: same-version already published path re-verifies the real public package (fail => red)', () => {
+  let r = runWorkflowStep('Re-verify the real public package (same version already published)', {
+    env: { TAG: 'v0.4.3124-onebot.6', VERSION: '0.4.3124-onebot.6' },
+    setup: (dir) => writePublicFixtures(dir, '0.4.3124-onebot.6'),
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /real public package re-verified/);
+  r = runWorkflowStep('Re-verify the real public package (same version already published)', {
+    env: { TAG: 'v0.4.3124-onebot.6', VERSION: '0.4.3124-onebot.6' },
+    setup: (dir) => writePublicFixtures(dir, '0.4.3124-onebot.6', { brokenZipDigest: true }),
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr + r.stdout, /::error title=public package re-verification::/);
+  assert.match(r.stderr + r.stdout, /NOT green/);
+  r = runWorkflowStep('Re-verify the real public package (same version already published)', {
+    env: { TAG: 'v0.4.3124-onebot.6', VERSION: '0.4.3124-onebot.6' },
+    setup: (dir) => { fs.writeFileSync(path.join(dir, 'fail-curl'), '1'); },
+  });
+  assert.notEqual(r.status, 0);
+});
+
+test('403 guard: publish writes abort when the default branch head moved; the target sha is never swapped', () => {
+  const sha = 'c'.repeat(40);
+  let r = runWorkflowStep('Confirm the target is still the trusted default branch head', {
+    env: { EXPECTED_HEAD: sha },
+    setup: (dir) => fs.writeFileSync(path.join(dir, 'refhead.txt'), sha + '\n', 'utf8'),
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /branch head confirmed/);
+  r = runWorkflowStep('Confirm the target is still the trusted default branch head', {
+    env: { EXPECTED_HEAD: sha },
+    setup: (dir) => fs.writeFileSync(path.join(dir, 'refhead.txt'), OTHER_SHA + '\n', 'utf8'),
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stdout + r.stderr, /::error title=stable publish blocked::/);
+  assert.match(r.stdout + r.stderr, /head moved/);
+  assert.match(r.stdout + r.stderr, /previous published release kept/);
+  assert.match(r.stdout + r.stderr, /NOT swapped/);
+});
+
+test('summary: verify conflict with an empty version fills the evidence chain from the pinned manifest', () => {
+  const r = runSummary({
+    RESULT_VERIFY: 'failure',
+    RESULT_BUILD: 'skipped',
+    RESULT_SIGN: 'skipped',
+    RESULT_STABLE: 'skipped',
+    PATCH_VERSION: '',
+    EXPECTED_VERSION: '',
+    UPSTREAM_TAG: 'v0.4.3155',
+    UPSTREAM_COMMIT: UPSTREAM_SHA,
+  }, {
+    jobs: verifyFailedJobs(),
+    verifyLog: conflictVerifyLog({ tag: 'v0.4.3155' }),
+    manifest: { schema: 'alma-onebot-series/1', patchVersion: '0.4.3155-onebot.6', patchBaseVersion: '0.4.3155', baseTag: 'v0.4.3155' },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  const ev = JSON.parse(r.raw);
+  assert.equal(ev.version, '0.4.3155-onebot.6', r.stdout + ' | ' + r.stderr);
+  assert.equal(ev.conflictDetected, true, r.stdout + ' | ' + r.stderr);
+  assert.equal(ev.conflictHandoff, 'handoff');
+  assert.equal(ev.conflictDedupeKey, UPSTREAM_SHA);
+  assert.equal(ev.conflictStatus, 'pending');
+  assert.ok(ev.conflictFiles.includes('bin/alma'));
+  // the conflict evidence keeps the complete chain: derived version + handoff fields
+  assert.match(r.raw, /"version":"0\.4\.3155-onebot\.6"/);
+  assert.match(r.raw, /"conflictHandoff":"handoff"/);
+});
+
+test('wiring: public re-verification, denylist, branch-head guard, full acceptance + rollback hook are wired without scope expansion', () => {
+  assert.match(DEDUP_SCRIPT, /verify_public_package\(\)/);
+  assert.match(DEDUP_SCRIPT, /releases\/tags\/\$tag/);
+  assert.match(DEDUP_SCRIPT, /rollback_denied\(\)/);
+  assert.match(DEDUP_SCRIPT, /rollback-denylist\.json\?ref=\$DEFAULT_BRANCH/);
+  assert.match(DEDUP_SCRIPT, /REAL public package re-verification failed/);
+  const rs = jobBlock('release-stable');
+  assert.match(rs, /Re-verify the real public package \(same version already published\)/);
+  assert.match(rs, /Confirm the target is still the trusted default branch head/);
+  assert.match(rs, /git\/ref\/heads\/\$DEFAULT_BRANCH/);
+  assert.match(rs, /contents\/\.github\/onebot\/rollback-denylist\.json\?ref=\$DEFAULT_BRANCH/);
+  assert.match(rs, /Full acceptance of the published package \(inside the publish job\)/);
+  assert.match(rs, /release\.mjs verify-feed/);
+  assert.match(rs, /Rollback hook after a failed full acceptance \(#70 interface pending\)/);
+  assert.match(rs, /ROLLBACK REQUIRED/);
+  assert.match(rs, /nothing claims the release was rolled back/);
+  // no permission expansion: still exactly two contents: write jobs, no actions: write
+  assert.equal([...wfText.matchAll(/^\s+contents:\s*write\s*$/gm)].length, 2);
+  assert.doesNotMatch(wfText, /^\s+actions:\s*write\s*$/m);
+  // summary fills an empty version from the pinned manifest
+  assert.match(SUMMARY_SCRIPT, /expected version is unknown|patchVersion/);
+  // standalone read-only acceptance workflow is unchanged/kept
+  const accWf = fs.readFileSync(path.join(repoRoot, '.github', 'workflows', 'release-acceptance.yml'), 'utf8');
+  assert.match(accWf, /post-release acceptance/);
+  assert.match(accWf, /contents: read/);
 });
