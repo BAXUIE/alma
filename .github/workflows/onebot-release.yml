@@ -398,6 +398,11 @@ jobs:
       slot: ${{ steps.lookup.outputs.slot }}
       primary_run: ${{ steps.lookup.outputs.primary_run }}
       expected_version: ${{ steps.lookup.outputs.expected_version }}
+      reuse: ${{ steps.lookup.outputs.reuse }}
+      reuse_run: ${{ steps.lookup.outputs.reuse_run }}
+      reuse_artifact: ${{ steps.lookup.outputs.reuse_artifact }}
+      release_tag: ${{ steps.lookup.outputs.release_tag }}
+      expected_tree: ${{ steps.lookup.outputs.expected_tree }}
     steps:
       - name: Look for a reusable candidate (same repo, workflow, fork sha, upstream sha)
         id: lookup
@@ -409,6 +414,7 @@ jobs:
           THIS_REPO: ${{ github.repository }}
           THIS_RUN_ID: ${{ github.run_id }}
           FORK_SHA: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           UPSTREAM_SHA: ${{ needs.upstream.outputs.commit }}
           UPSTREAM_TAG: ${{ needs.upstream.outputs.tag }}
           WORKFLOW_FILE: onebot-release.yml
@@ -423,7 +429,13 @@ jobs:
           primary_state=""
           primary_run=""
           expected_version=""
+          expected_tree=""
+          reuse="false"
+          reuse_run=""
+          reuse_artifact=""
+          release_tag=""
           emit() {
+            if [ -n "$expected_version" ]; then release_tag="v${expected_version}"; fi
             {
               echo "skip=$skip"
               echo "prior_run=$prior"
@@ -433,6 +445,11 @@ jobs:
               echo "primary_state=$primary_state"
               echo "primary_run=$primary_run"
               echo "expected_version=$expected_version"
+              echo "reuse=$reuse"
+              echo "reuse_run=$reuse_run"
+              echo "reuse_artifact=$reuse_artifact"
+              echo "release_tag=$release_tag"
+              echo "expected_tree=$expected_tree"
             } >> "$GITHUB_OUTPUT"
             # Machine-readable slot evidence (thread #70 reads this from the
             # run log): one JSON object per run, prefixed.
@@ -440,7 +457,8 @@ jobs:
             EV_DECISION="$slot_decision" EV_PSTATE="$primary_state" EV_PRUN="$primary_run" \
             EV_TAG="${UPSTREAM_TAG:-}" EV_SHA="${UPSTREAM_SHA:-}" EV_VER="$expected_version" \
             EV_SKIP="$skip" EV_REASON="$reason" EV_PRIOR="$prior" EV_RUN="$THIS_RUN_ID" \
-            EV_ATTEMPT="${GITHUB_RUN_ATTEMPT:-1}" \
+            EV_ATTEMPT="${GITHUB_RUN_ATTEMPT:-1}" EV_REUSE="$reuse" EV_REUSE_RUN="$reuse_run" \
+            EV_REUSE_ART="$reuse_artifact" \
             python3 - <<'PY'
           import json, os
           e = os.environ
@@ -459,7 +477,10 @@ jobs:
               "expectedVersion": e.get("EV_VER", ""),
               "dedupSkip": e.get("EV_SKIP", "") == "true",
               "prior": e.get("EV_PRIOR", ""),
-              "reason": e.get("EV_REASON", "")
+              "reason": e.get("EV_REASON", ""),
+              "reuse": e.get("EV_REUSE", "") == "true",
+              "reuseRun": e.get("EV_REUSE_RUN", ""),
+              "reuseArtifact": e.get("EV_REUSE_ART", "")
           }, ensure_ascii=False, separators=(",", ":")))
           PY
           }
@@ -612,7 +633,74 @@ jobs:
               sys.exit(1)
           PY
           )" || expected_version=""
+            expected_tree="$(python3 - "$tmp/manifest_ev.json" <<'PYTREE'
+          import json, sys
+          try:
+              print(str(json.load(open(sys.argv[1], encoding="utf-8")).get("finalTree") or ""))
+          except Exception:
+              print("")
+          PYTREE
+          )"
           fi
+
+              cat > "$tmp/jobs_hash.py" <<'PY'
+          import sys, re, hashlib
+          want = ["verify", "build", "sign", "release-draft", "release-stable"]
+          lines = sys.stdin.buffer.read().decode("utf-8", errors="replace").splitlines()
+          try:
+              start = next(i for i, l in enumerate(lines) if l.rstrip() == "jobs:")
+          except StopIteration:
+              sys.exit(1)
+          blocks, cur, buf = {}, None, []
+          for l in lines[start + 1:]:
+              m = re.match(r"^  ([a-z0-9-]+):\s*$", l)
+              if m:
+                  if cur is not None:
+                      blocks[cur] = "\n".join(buf)
+                  cur, buf = m.group(1), []
+              elif cur is not None:
+                  buf.append(l)
+          if cur is not None:
+              blocks[cur] = "\n".join(buf)
+          if any(w not in blocks for w in want):
+              sys.exit(1)
+          text = "\n".join(blocks[w].rstrip() for w in want)
+          print(hashlib.sha256(text.encode("utf-8")).hexdigest())
+          PY
+
+              fp_of() {
+                local sha="$1" patches anchors relmjs manifest wf wfhash h
+                patches="$(gh api "repos/$THIS_REPO/contents/.github/onebot/patches?ref=$sha" --jq '.[] | [.name,.sha] | @tsv' 2>/dev/null || true)"
+                [ -n "$patches" ] || return 1
+                anchors="$(gh api "repos/$THIS_REPO/contents/.github/onebot/compat-anchors.json?ref=$sha" -H "Accept: application/vnd.github.raw" 2>/dev/null || true)"
+                relmjs="$(gh api "repos/$THIS_REPO/contents/.github/onebot/release.mjs?ref=$sha" -H "Accept: application/vnd.github.raw" 2>/dev/null || true)"
+                manifest="$(gh api "repos/$THIS_REPO/contents/.github/onebot/series-manifest.json?ref=$sha" -H "Accept: application/vnd.github.raw" 2>/dev/null || true)"
+                wf="$(gh api "repos/$THIS_REPO/contents/.github/workflows/onebot-release.yml?ref=$sha" -H "Accept: application/vnd.github.raw" 2>/dev/null || true)"
+                [ -n "$anchors" ] && [ -n "$relmjs" ] && [ -n "$manifest" ] && [ -n "$wf" ] || return 1
+                wfhash="$(printf '%s\n' "$wf" | python3 "$tmp/jobs_hash.py" 2>/dev/null || true)"
+                printf '%s' "$wfhash" | grep -Eq '^[0-9a-f]{64}$' || return 1
+                gatefp="$(gate_fp_of "$sha" || true)"
+                printf '%s' "$gatefp" | grep -Eq '^[0-9a-f]{64}$' || return 1
+                {
+                  printf '%s\n' "$patches" | LC_ALL=C sort
+                  for h in "$anchors" "$relmjs" "$manifest"; do
+                    printf '%s' "$h" | sha256sum | awk '{print $1}'
+                  done
+                  printf '%s\n' "$wfhash"
+                  printf '%s\n' "$gatefp"
+                } | sha256sum | awk '{print $1}'
+              }
+              # Desktop-side acceptance gates (runner + copied overlay tests): a newly
+              # added/changed gate test changes the fingerprint, so an old package or
+              # published release can never skip a newly added test.
+              gate_fp_of() {
+                local sha="$1" top app nup
+                top="$(gh api "repos/$THIS_REPO/contents/.github/onebot/desktop-acceptance?ref=$sha" --jq '.[] | [.type,.name,.sha] | @tsv' 2>/dev/null || true)"
+                app="$(gh api "repos/$THIS_REPO/contents/.github/onebot/desktop-acceptance/overlay/desktop-native/internal/app?ref=$sha" --jq '.[] | [.type,.name,.sha] | @tsv' 2>/dev/null || true)"
+                nup="$(gh api "repos/$THIS_REPO/contents/.github/onebot/desktop-acceptance/overlay/desktop-native/internal/nupdate?ref=$sha" --jq '.[] | [.type,.name,.sha] | @tsv' 2>/dev/null || true)"
+                [ -n "$top" ] && [ -n "$app" ] && [ -n "$nup" ] || return 1
+                { printf '%s\n' "$top"; printf '%s\n' "$app"; printf '%s\n' "$nup"; } | LC_ALL=C sort | sha256sum | awk '{print $1}'
+              }
 
           # 0) Published releases (non-draft). A candidate artifact alone does
           #    not make a scheduled run redundant: the version for this upstream
@@ -624,6 +712,329 @@ jobs:
             rel_ok=true
           else
             echo "::warning title=dedup::could not list releases; not skipping: $(tail -c 300 "$tmp/rel.err" | tr '\n' ' ')"
+          fi
+
+          # 0b) Reuse a signed-but-unpublished artifact from a run that failed
+          #     ONLY in the publish phase (schedule runs, before any rebuild).
+          #     Accept only: this repo + trusted default branch + scheduled run
+          #     of this workflow; preflight/upstream/dedup/verify/build/sign all
+          #     succeeded and only the publish phase failed; the failure was
+          #     NOT a 401/403 permission error (else the same stale target would
+          #     loop); the signed artifact is unexpired and this version is not
+          #     already published; evidence.json proves run/attempt/head/upstream
+          #     tag+sha/version and decision=blocked; and patches, manifest,
+          #     anchors, release.mjs, workflow jobs AND desktop-acceptance Windows
+          #     gate tests are byte-identical at the source head and github.sha
+          #     (so a newly added Windows test can never be skipped by an old
+          #     package). Any lookup/permission problem => reuse stays false and
+          #     the normal full build runs.
+          cat > "$tmp/reuse_candidates.py" <<'PYRC'
+          import io, json, os, subprocess, sys, zipfile
+
+          repo = os.environ["THIS_REPO"]
+          run_self = str(os.environ.get("THIS_RUN_ID", ""))
+          upstream_tag = os.environ.get("UPSTREAM_TAG", "")
+          upstream_sha = os.environ.get("UPSTREAM_SHA", "")
+          expected = os.environ.get("EXPECTED_VERSION", "")
+          default_branch = os.environ.get("DEFAULT_BRANCH", "onebot/v1")
+          workflow_file = os.environ.get("WORKFLOW_FILE", "onebot-release.yml")
+
+          gh_prefix = ["gh"]
+          if os.environ.get("ONEBOT_GH_WRAPPER") and os.environ.get("ONEBOT_GH_SCRIPT"):
+              gh_prefix = [os.environ["ONEBOT_GH_WRAPPER"], os.environ["ONEBOT_GH_SCRIPT"]]
+
+          def gh(args):
+              p = subprocess.run(gh_prefix + ["api"] + args, capture_output=True)
+              return p.returncode, p.stdout, p.stderr
+
+          def gh_json(args):
+              rc, out, err = gh(args)
+              if rc != 0:
+                  return None
+              try:
+                  return json.loads(out.decode("utf-8", "replace"))
+              except Exception:
+                  return None
+
+          def future(ts):
+              import datetime
+              try:
+                  d = datetime.datetime.strptime(str(ts), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+              except Exception:
+                  return False
+              return d > datetime.datetime.now(datetime.timezone.utc)
+
+          bad = ("failure", "timed_out", "cancelled", "startup_failure", "action_required")
+          prefixes = [
+              ("preflight", "preflight"),
+              ("resolve official baseline", "upstream"),
+              ("dedup", "dedup"),
+              ("patch source check", "verify"),
+              ("windows build", "build"),
+              ("sign the update asset", "sign"),
+              ("draft release", "release-draft"),
+              ("publish stable release", "release-stable"),
+          ]
+
+          def stage_of(j):
+              nm = str(j.get("name") or "").lower()
+              for pre, st in prefixes:
+                  if nm.startswith(pre):
+                      return st
+              return ""
+
+          def emit_none(why):
+              sys.stderr.write("reuse: %s\n" % why)
+
+          def job_log_text(job_id):
+              rc, zbytes, zerr = gh(["repos/%s/actions/jobs/%s/logs" % (repo, job_id)])
+              if rc != 0:
+                  return None
+              if zbytes[:2] == b"PK":
+                  try:
+                      with zipfile.ZipFile(io.BytesIO(zbytes)) as z:
+                          for name in z.namelist():
+                              if name.endswith(".txt") or name.endswith(".log"):
+                                  return z.read(name).decode("utf-8", "replace")
+                          return z.read(z.namelist()[0]).decode("utf-8", "replace")
+                  except Exception:
+                      return None
+              return zbytes.decode("utf-8", "replace")
+
+          def permission_denied(text):
+              t = str(text or "")
+              for marker in (
+                  '"kind":"permission"',
+                  '"kind": "permission"',
+                  "kind=permission",
+                  "status=403",
+                  "HTTP 403",
+                  "403 Forbidden",
+                  "Resource not accessible by integration",
+                  "Resource not accessible by personal access token",
+              ):
+                  if marker in t:
+                      return True
+              return False
+
+          def main():
+              if not expected:
+                  emit_none("no expected version")
+                  return
+              p = subprocess.run(gh_prefix + ["release", "list", "--repo", repo, "--limit", "200", "--json", "tagName,isDraft"], capture_output=True)
+              if p.returncode != 0:
+                  emit_none("release list unreadable")
+                  return
+              try:
+                  rel = json.loads(p.stdout.decode("utf-8", "replace"))
+              except Exception:
+                  emit_none("release list unparsable")
+                  return
+              for r in rel:
+                  if isinstance(r, dict) and r.get("isDraft") is not True and str(r.get("tagName") or "") in ("v" + expected, expected):
+                      emit_none("version already published")
+                      return
+
+              names = {"onebot-release-assets-" + expected, "onebot-release-assets-" + expected + "-on-" + upstream_tag}
+              arts = []
+              for page in (1, 2, 3):
+                  data = gh_json(["repos/%s/actions/artifacts?per_page=100&page=%d" % (repo, page)])
+                  if data is None:
+                      if page == 1:
+                          emit_none("artifacts list unreadable or permission denied (falling back to a full build)")
+                          return
+                      break
+                  items = data.get("artifacts") or []
+                  arts.extend(items)
+                  if len(items) < 100:
+                      break
+              cands = []
+              for a in arts:
+                  if not isinstance(a, dict):
+                      continue
+                  if str(a.get("name") or "") not in names:
+                      continue
+                  if a.get("expired") is not False:
+                      continue
+                  if not future(a.get("expires_at")):
+                      continue
+                  wr = a.get("workflow_run") or {}
+                  rid = str(wr.get("id") or "")
+                  if not rid or rid == run_self:
+                      continue
+                  cands.append((str(a.get("created_at") or ""), str(a.get("id") or ""), str(a.get("name") or ""), rid, str(wr.get("head_sha") or "")))
+              if not cands:
+                  emit_none("no unexpired signed artifact for %s" % expected)
+                  return
+              cands.sort(reverse=True)
+              last = "no qualifying signed artifact"
+              for created, aid, aname, rid, wr_sha in cands[:5]:
+                  run = gh_json(["repos/%s/actions/runs/%s" % (repo, rid)])
+                  if not isinstance(run, dict):
+                      last = "run %s unreadable" % rid
+                      continue
+                  head_sha = str(run.get("head_sha") or "")
+                  attempt = run.get("run_attempt")
+                  if not isinstance(attempt, int):
+                      try:
+                          attempt = int(attempt)
+                      except Exception:
+                          attempt = 0
+                  if (run.get("repository") or {}).get("full_name") != repo:
+                      last = "run %s is not this repo" % rid
+                      continue
+                  if (run.get("head_repository") or {}).get("full_name") != repo:
+                      last = "run %s head repo is not this repo" % rid
+                      continue
+                  if str(run.get("path") or "") != ".github/workflows/" + workflow_file:
+                      last = "run %s is not this workflow" % rid
+                      continue
+                  if str(run.get("event") or "") != "schedule":
+                      last = "run %s is not a scheduled run" % rid
+                      continue
+                  if str(run.get("head_branch") or "") != default_branch:
+                      last = "run %s was not on the trusted default branch" % rid
+                      continue
+                  if str(run.get("conclusion") or "") != "failure":
+                      last = "run %s did not fail" % rid
+                      continue
+                  if len(head_sha) != 40 or any(ch not in "0123456789abcdef" for ch in head_sha):
+                      last = "run %s has an unusable head sha" % rid
+                      continue
+                  if wr_sha and wr_sha != head_sha:
+                      last = "artifact workflow_run head does not match run head"
+                      continue
+                  if attempt < 1:
+                      last = "run %s has no run_attempt" % rid
+                      continue
+                  jobs = gh_json(["repos/%s/actions/runs/%s/jobs?per_page=100&filter=latest" % (repo, rid)])
+                  if not isinstance(jobs, dict) or not isinstance(jobs.get("jobs"), list):
+                      last = "jobs of run %s unreadable" % rid
+                      continue
+                  st = {}
+                  failed_step = ""
+                  failed_job_id = ""
+                  for j in jobs.get("jobs") or []:
+                      s = stage_of(j)
+                      if not s:
+                          continue
+                      st[s] = str(j.get("conclusion") or "")
+                      if s == "release-stable":
+                          failed_job_id = str(j.get("id") or "")
+                          for step in sorted(j.get("steps") or [], key=lambda x: x.get("number") or 0):
+                              if str(step.get("conclusion") or "") in bad:
+                                  failed_step = str(step.get("name") or "")
+                                  break
+                  ok_stages = True
+                  for need_s in ("preflight", "upstream", "dedup", "verify", "build", "sign"):
+                      if st.get(need_s) != "success":
+                          last = "run %s: stage %s was %r, not success" % (rid, need_s, st.get(need_s))
+                          ok_stages = False
+                          break
+                  if ok_stages and st.get("release-draft") not in ("skipped", "success"):
+                      last = "run %s: release-draft was %r" % (rid, st.get("release-draft"))
+                      ok_stages = False
+                  if ok_stages and st.get("release-stable") != "failure":
+                      last = "run %s: release-stable was %r, not failure" % (rid, st.get("release-stable"))
+                      ok_stages = False
+                  if ok_stages:
+                      if not (failed_step.startswith("Publish the release as the latest Release")
+                              or failed_step.startswith("Verify the published latest feed serves these exact bytes")):
+                          last = "run %s: failed step %r is not a publish-phase step" % (rid, failed_step)
+                          ok_stages = False
+                  if not ok_stages:
+                      continue
+                  # A 403/401 permission failure is NOT a reusable publish glitch:
+                  # reusing the same stale target would just loop into the same 403.
+                  # Unreadable logs cannot rule a permission failure out -> fail
+                  # closed and fall back to a full build.
+                  if failed_job_id:
+                      log = job_log_text(failed_job_id)
+                      if log is None or not log.strip():
+                          last = "run %s: publish job log unreadable or permission denied — cannot rule out a permission failure; falling back to a full build" % rid
+                          continue
+                      if permission_denied(log):
+                          last = "run %s: source publish failed with a permission error (HTTP 403/401) — not reused, no loop on the old target; falling back to a full build" % rid
+                          continue
+                  evname = "release-evidence-%s-%d" % (rid, attempt)
+                  rc_ra, out_ra, _ = gh(["repos/%s/actions/runs/%s/artifacts?per_page=100" % (repo, rid), "--jq", ".artifacts[] | [.id, .name, (.expired|tostring), .expires_at] | @tsv"])
+                  if rc_ra != 0:
+                      last = "artifacts of run %s unreadable" % rid
+                      continue
+                  ev = None
+                  for line_ra in out_ra.decode("utf-8", "replace").splitlines():
+                      cols_ra = line_ra.split("	")
+                      if len(cols_ra) >= 4 and cols_ra[1] == evname and cols_ra[2] == "false" and future(cols_ra[3]):
+                          ev = {"id": cols_ra[0]}
+                          break
+                  if ev is None:
+                      last = "run %s has no unexpired evidence artifact %s" % (rid, evname)
+                      continue
+                  rc, zbytes, zerr = gh(["repos/%s/actions/artifacts/%s/zip" % (repo, ev.get("id"))])
+                  if rc != 0:
+                      last = "evidence artifact of run %s could not be downloaded" % rid
+                      continue
+                  try:
+                      with zipfile.ZipFile(io.BytesIO(zbytes)) as z:
+                          with z.open("evidence.json") as fh:
+                              evd = json.loads(fh.read().decode("utf-8", "replace"))
+                  except Exception:
+                      last = "evidence artifact of run %s is not readable" % rid
+                      continue
+                  probs = []
+                  if not isinstance(evd, dict):
+                      probs.append("evidence is not an object")
+                  else:
+                      if evd.get("schemaVersion") != 1:
+                          probs.append("schemaVersion")
+                      if str(evd.get("runId")) != rid:
+                          probs.append("runId")
+                      if evd.get("runAttempt") != attempt:
+                          probs.append("runAttempt")
+                      if str(evd.get("headSha") or "") != head_sha:
+                          probs.append("headSha")
+                      if str(evd.get("upstreamTag") or "") != upstream_tag:
+                          probs.append("upstreamTag")
+                      if str(evd.get("upstreamSha") or "") != upstream_sha:
+                          probs.append("upstreamSha")
+                      if str(evd.get("version") or "") != expected:
+                          probs.append("version")
+                      if str(evd.get("decision") or "") != "blocked":
+                          probs.append("decision=%r" % evd.get("decision"))
+                  if probs:
+                      last = "run %s evidence mismatch: %s" % (rid, ",".join(probs))
+                      continue
+                  print("\t".join([aid, aname, rid, head_sha, str(attempt)]))
+              if last:
+                  emit_none(last)
+
+          main()
+          PYRC
+          if [ "$EVENT_NAME" = "schedule" ] && [ -n "$expected_version" ] && [ "$rel_ok" = "true" ]; then
+            if reuse_candidates="$(EXPECTED_VERSION="$expected_version" python3 "$tmp/reuse_candidates.py" 2> "$tmp/reuse.err")"; then
+              if [ -n "$reuse_candidates" ]; then
+                fp_cur="$(fp_of "$FORK_SHA" || true)"
+                while IFS=$'\t' read -r cand_art_id cand_art cand_run cand_head cand_attempt; do
+                  [ -n "${cand_art_id:-}" ] || continue
+                  fp_src="$(fp_of "$cand_head" || true)"
+                  if printf '%s' "$fp_src" | grep -Eq '^[0-9a-f]{64}$' && [ -n "$fp_cur" ] && [ "$fp_src" = "$fp_cur" ]; then
+                    reuse=true
+                    reuse_run="$cand_run"
+                    reuse_artifact="$cand_art"
+                    skip=true
+                    prior="$cand_run"
+                    reason="reuse-signed: signed artifact $cand_art from run $cand_run (same repo + trusted default branch + upstream $UPSTREAM_TAG=$UPSTREAM_SHA + version $expected_version; patches, manifest, anchors, release.mjs, workflow sign/build/recovery jobs and desktop-acceptance gates incl. the Windows tests are byte-identical at $cand_head and $FORK_SHA; sign succeeded, that run failed only in the publish phase and not on a permission error); rebuild skipped; release-stable re-verifies signature/feed/version, runs verify-stable anti-rollback + same-version and publishes through release-recovery.mjs"
+                    echo "dedup: $reason"
+                    emit
+                    exit 0
+                  fi
+                  echo "dedup: reuse candidate run $cand_run rejected: build/sign/gate inputs differ from $FORK_SHA (full build proceeds)"
+                done <<< "$reuse_candidates"
+              fi
+            else
+              echo "::warning title=dedup::reuse candidate lookup failed; falling back to a full build"
+            fi
+            if [ -s "$tmp/reuse.err" ]; then echo "dedup: $(head -c 300 "$tmp/reuse.err" | tr '\n' ' ')"; fi
           fi
 
           # 1) Successful runs of THIS workflow in THIS repo at THIS fork sha
@@ -802,50 +1213,6 @@ jobs:
             fi
 
             if [ -n "$rel_sha" ]; then
-              cat > "$tmp/jobs_hash.py" <<'PY'
-          import sys, re, hashlib
-          want = ["verify", "build", "sign", "release-draft", "release-stable"]
-          lines = sys.stdin.buffer.read().decode("utf-8", errors="replace").splitlines()
-          try:
-              start = next(i for i, l in enumerate(lines) if l.rstrip() == "jobs:")
-          except StopIteration:
-              sys.exit(1)
-          blocks, cur, buf = {}, None, []
-          for l in lines[start + 1:]:
-              m = re.match(r"^  ([a-z0-9-]+):\s*$", l)
-              if m:
-                  if cur is not None:
-                      blocks[cur] = "\n".join(buf)
-                  cur, buf = m.group(1), []
-              elif cur is not None:
-                  buf.append(l)
-          if cur is not None:
-              blocks[cur] = "\n".join(buf)
-          if any(w not in blocks for w in want):
-              sys.exit(1)
-          text = "\n".join(blocks[w].rstrip() for w in want)
-          print(hashlib.sha256(text.encode("utf-8")).hexdigest())
-          PY
-
-              fp_of() {
-                local sha="$1" patches anchors relmjs manifest wf wfhash h
-                patches="$(gh api "repos/$THIS_REPO/contents/.github/onebot/patches?ref=$sha" --jq '.[] | [.name,.sha] | @tsv' 2>/dev/null || true)"
-                [ -n "$patches" ] || return 1
-                anchors="$(gh api "repos/$THIS_REPO/contents/.github/onebot/compat-anchors.json?ref=$sha" -H "Accept: application/vnd.github.raw" 2>/dev/null || true)"
-                relmjs="$(gh api "repos/$THIS_REPO/contents/.github/onebot/release.mjs?ref=$sha" -H "Accept: application/vnd.github.raw" 2>/dev/null || true)"
-                manifest="$(gh api "repos/$THIS_REPO/contents/.github/onebot/series-manifest.json?ref=$sha" -H "Accept: application/vnd.github.raw" 2>/dev/null || true)"
-                wf="$(gh api "repos/$THIS_REPO/contents/.github/workflows/onebot-release.yml?ref=$sha" -H "Accept: application/vnd.github.raw" 2>/dev/null || true)"
-                [ -n "$anchors" ] && [ -n "$relmjs" ] && [ -n "$manifest" ] && [ -n "$wf" ] || return 1
-                wfhash="$(printf '%s\n' "$wf" | python3 "$tmp/jobs_hash.py" 2>/dev/null || true)"
-                printf '%s' "$wfhash" | grep -Eq '^[0-9a-f]{64}$' || return 1
-                {
-                  printf '%s\n' "$patches" | LC_ALL=C sort
-                  for h in "$anchors" "$relmjs" "$manifest"; do
-                    printf '%s' "$h" | sha256sum | awk '{print $1}'
-                  done
-                  printf '%s\n' "$wfhash"
-                } | sha256sum | awk '{print $1}'
-              }
 
               fp_rel="$(fp_of "$rel_sha" || true)"
               fp_head="$(fp_of "$FORK_SHA" || true)"
@@ -1718,12 +2085,13 @@ jobs:
   # ------------------------------------------------------------------------
   release-stable:
     name: Publish stable release (latest feed)
-    needs: [preflight, upstream, verify, build, sign]
-    if: github.repository == 'BAXUIE/alma' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && needs.preflight.outputs.release_channel == 'stable' && needs.sign.outputs.signed == 'true'
+    needs: [preflight, upstream, dedup, verify, build, sign]
+    if: github.repository == 'BAXUIE/alma' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && needs.preflight.outputs.release_channel == 'stable' && (needs.sign.outputs.signed == 'true' || needs.dedup.outputs.reuse == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: write
+      actions: read
     outputs:
       already_published: ${{ steps.gate.outputs.already_published }}
     steps:
@@ -1737,10 +2105,26 @@ jobs:
           path: trusted
 
       - name: Download the SIGNED release assets artifact
+        if: needs.dedup.outputs.reuse != 'true'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: ${{ needs.sign.outputs.signed_artifact }}
           path: release-assets
+
+      # Reuse path: the signed artifact comes from the earlier run that failed
+      # ONLY in the publish phase (dedup proved repo/default branch/upstream/
+      # version/inputs+gates incl. desktop-acceptance Windows tests/evidence,
+      # sign succeeded and the failure was not a 401/403 permission error). It
+      # is downloaded read-only from that run and re-verified below exactly
+      # like a fresh one.
+      - name: Download the SIGNED release assets artifact from the reuse run
+        if: needs.dedup.outputs.reuse == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.dedup.outputs.reuse_artifact }}
+          path: release-assets
+          run-id: ${{ needs.dedup.outputs.reuse_run }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       # The exact bytes about to be published are re-checked here: the zip's
       # size and sha512 against latest.yml, its Ed25519 signature against the
@@ -1751,7 +2135,7 @@ jobs:
           node trusted/.github/onebot/release.mjs verify-feed
           --dir release-assets
           --feed latest.yml
-          --version "${{ needs.verify.outputs.patch_version }}"
+          --version "${{ needs.verify.outputs.patch_version || needs.dedup.outputs.expected_version }}"
           --feed-url "${{ needs.preflight.outputs.feed_base }}"
           --public-key "${{ needs.preflight.outputs.public_key }}"
 
@@ -1765,8 +2149,8 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.build.outputs.release_tag }}
-          VERSION: ${{ needs.verify.outputs.patch_version }}
+          TAG: ${{ needs.build.outputs.release_tag || needs.dedup.outputs.release_tag }}
+          VERSION: ${{ needs.verify.outputs.patch_version || needs.dedup.outputs.expected_version }}
         run: |
           set -euo pipefail
           # REST API, not `gh release list` (which hides drafts): drafts are
@@ -1787,20 +2171,33 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.build.outputs.release_tag }}
-          VERSION: ${{ needs.verify.outputs.patch_version }}
+          TAG: ${{ needs.build.outputs.release_tag || needs.dedup.outputs.release_tag }}
+          VERSION: ${{ needs.verify.outputs.patch_version || needs.dedup.outputs.expected_version }}
           UPSTREAM_TAG: ${{ needs.upstream.outputs.tag }}
           UPSTREAM_COMMIT: ${{ needs.upstream.outputs.commit }}
-          VERIFIED_TREE: ${{ needs.verify.outputs.tree }}
+          VERIFIED_TREE: ${{ needs.verify.outputs.tree || needs.dedup.outputs.expected_tree }}
           CANDIDATE_SHASUMS: ${{ needs.build.outputs.candidate_sha256 }}
           ASSET_NAME: ${{ needs.build.outputs.asset_name }}
           ASSET_SIZE: ${{ needs.build.outputs.asset_size }}
           FEED_NAME: ${{ needs.build.outputs.feed_name }}
           FEED_SHA256: ${{ needs.build.outputs.feed_sha256 }}
+          REUSE_RUN: ${{ needs.dedup.outputs.reuse_run }}
+          REUSE_ARTIFACT: ${{ needs.dedup.outputs.reuse_artifact }}
           FEED_BASE: ${{ github.server_url }}/${{ github.repository }}/releases/latest/download
         run: |
           set -euo pipefail
           notes="$(mktemp)"
+          REUSE_LINE=""
+          if [ -n "${REUSE_RUN:-}" ]; then
+            zip_file="$(find release-assets -maxdepth 1 -type f -name '*.zip' | head -n 1 || true)"
+            [ -n "$zip_file" ] || { echo "::error::no release zip in the reused artifact"; exit 1; }
+            ASSET_NAME="${ASSET_NAME:-$(basename "$zip_file")}"
+            ASSET_SIZE="${ASSET_SIZE:-$(stat -c%s "$zip_file")}"
+            FEED_NAME="${FEED_NAME:-latest.yml}"
+            FEED_SHA256="${FEED_SHA256:-$(sha256sum release-assets/latest.yml | awk '{print $1}')}"
+            CANDIDATE_SHASUMS="${CANDIDATE_SHASUMS:-reused signed artifact (not rebuilt)}"
+            REUSE_LINE="Reused the signed artifact ${REUSE_ARTIFACT} from run ${REUSE_RUN} (that run built this exact version and failed only in the publish phase); the signature, feed and version above were re-verified with the pinned key before publishing."
+          fi
           cat > "$notes" <<EOF
           ## OneBot fork release $VERSION
 
@@ -1810,6 +2207,8 @@ jobs:
           Signed and published after every gate passed (scheduled auto-tracking, or an
           explicit manual stable run). The assets are the signed Windows x64 updater zip
           and the generic \`latest.yml\` feed that \`$FEED_BASE/latest.yml\` serves.
+
+          ${REUSE_LINE:-}
 
           Gates that passed before the build started:
           - 补丁源校验: the patch series re-derived from git matches the pinned manifest
@@ -1853,8 +2252,8 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.build.outputs.release_tag }}
-          VERSION: ${{ needs.verify.outputs.patch_version }}
+          TAG: ${{ needs.build.outputs.release_tag || needs.dedup.outputs.release_tag }}
+          VERSION: ${{ needs.verify.outputs.patch_version || needs.dedup.outputs.expected_version }}
         run: |
           set -euo pipefail
           die() { echo "::error title=latest feed verification::$1"; exit 1; }
@@ -1932,6 +2331,9 @@ jobs:
           SLOT: ${{ needs.dedup.outputs.slot }}
           PRIMARY_RUN: ${{ needs.dedup.outputs.primary_run }}
           EXPECTED_VERSION: ${{ needs.dedup.outputs.expected_version }}
+          REUSE: ${{ needs.dedup.outputs.reuse }}
+          REUSE_RUN: ${{ needs.dedup.outputs.reuse_run }}
+          REUSE_ARTIFACT: ${{ needs.dedup.outputs.reuse_artifact }}
           SCHEDULE: ${{ github.event.schedule }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
           HEAD_SHA: ${{ github.sha }}
@@ -1965,6 +2367,9 @@ jobs:
             echo "| channel | \`${CHANNEL:-n/a}\` |"
             echo "| schedule / slot | \`${SCHEDULE:-manual}\`${SLOT:+ (slot $SLOT)} |"
             echo "| slot decision | \`${SLOT_DECISION:-n/a}\` |"
+            if [ "${REUSE:-false}" = "true" ]; then
+              echo "| reused signed artifact | \`${REUSE_ARTIFACT:-n/a}\` from run \`${REUSE_RUN:-n/a}\` (verify/build/sign skipped) |"
+            fi
             echo "| expected version | \`${EXPECTED_VERSION:-${PATCH_VERSION:-n/a}}\` |"
             echo "| artifact | \`${ARTIFACT:-none}\` |"
             echo ""
@@ -2001,7 +2406,13 @@ jobs:
               # dedup skipped verify/build/sign/release — skipped is expected, not blocked
               add_fail sign "$RESULT_SIGN"
               add_fail release-draft "$RESULT_DRAFT"
-              add_fail release-stable "$RESULT_STABLE"
+              if [ "${REUSE:-false}" = "true" ]; then
+                # reuse-signed: verify/build/sign are skipped, but release-stable
+                # MUST run (re-verify + verify-stable + recovery publish) and succeed
+                [ "$RESULT_STABLE" = "success" ] || blocked="$blocked release-stable($RESULT_STABLE)"
+              else
+                add_fail release-stable "$RESULT_STABLE"
+              fi
             elif [ "${CHANNEL:-}" = "draft" ]; then
               [ "$RESULT_SIGN" = "success" ] || blocked="$blocked sign($RESULT_SIGN)"
               [ "$RESULT_DRAFT" = "success" ] || blocked="$blocked release-draft($RESULT_DRAFT)"
@@ -2218,6 +2629,12 @@ jobs:
               fi
               echo ""
               echo "- step names and links only: no log excerpts or environment values are included here"
+            elif [ "${DEDUP_SKIP:-false}" = "true" ] && [ "${REUSE:-false}" = "true" ] && [ "${ALREADY_PUBLISHED:-false}" != "true" ]; then
+              echo "### Reused a signed artifact — published without a rebuild"
+              echo ""
+              echo "- reused run: \`${REUSE_RUN:-n/a}\`, signed artifact: \`${REUSE_ARTIFACT:-n/a}\` (that run built this exact upstream/version and failed only in the publish phase, not on a permission error)"
+              echo "- verify/build/sign were skipped; release-stable re-verified signature/feed/version, ran the original verify-stable anti-rollback + same-version gate and published through release-recovery.mjs"
+              echo "- nothing was rebuilt, uploaded or installed by this run"
             elif [ "${DEDUP_SKIP:-false}" = "true" ]; then
               echo "### SKIPPED by dedup — this version is already built and published"
               echo ""
@@ -2294,6 +2711,9 @@ jobs:
               if [ "${SLOT_DECISION:-}" = "skip_active" ]; then
                 decision="active"
                 ev_reason="staggered catch-up skipped: slot $SLOT still has active run $PRIMARY_RUN (not a publish)"
+              elif [ "${REUSE:-false}" = "true" ] && [ "${ALREADY_PUBLISHED:-false}" != "true" ]; then
+                decision="published"
+                ev_reason="published from a reused signed artifact (run $REUSE_RUN, artifact $REUSE_ARTIFACT); rebuild skipped, signature/feed/version re-verified, verify-stable passed, published via release-recovery.mjs"
               else
                 decision="dedup"
                 ev_reason="${DEDUP_REASON:-dedup skip}"
@@ -2326,6 +2746,7 @@ jobs:
           EV_VERSION="$version" EV_CHANNEL="${CHANNEL:-}" \
           EV_SLOT_DECISION="${SLOT_DECISION:-}" EV_SLOT="${SLOT:-}" EV_PRIMARY_RUN="${PRIMARY_RUN:-}" \
           EV_FAILED_STAGE="${failed_stage:-}" EV_FAILED_STEP="${first_failed_step:-}" EV_RUN_URL="${RUN_URL:-}" \
+          EV_REUSE="${REUSE:-false}" EV_REUSE_RUN="${REUSE_RUN:-}" EV_REUSE_ART="${REUSE_ARTIFACT:-}" \
           EV_CONFLICT_DETECTED="${conflict_detected:-false}" EV_CONFLICT_HANDOFF="${conflict_handoff:-none}" \
           EV_CONFLICT_DEDUPE_KEY="${conflict_dedupe_key:-}" EV_CONFLICT_FILES_JSON="${conflict_files_json:-[]}" \
           EV_CONFLICT_STATUS="${conflict_status:-}" \
@@ -2363,6 +2784,9 @@ jobs:
               "failedStage": e.get("EV_FAILED_STAGE", ""),
               "failedStep": e.get("EV_FAILED_STEP", ""),
               "runUrl": e.get("EV_RUN_URL", ""),
+              "reuse": e.get("EV_REUSE", "") == "true",
+              "reuseRun": e.get("EV_REUSE_RUN", ""),
+              "reuseArtifact": e.get("EV_REUSE_ART", ""),
               "conflictDetected": e.get("EV_CONFLICT_DETECTED", "") == "true",
               "conflictHandoff": e.get("EV_CONFLICT_HANDOFF", "none") or "none",
               "conflictDedupeKey": e.get("EV_CONFLICT_DEDUPE_KEY", ""),

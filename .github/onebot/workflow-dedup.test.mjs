@@ -74,6 +74,28 @@ const FAKE_GH = `#!/usr/bin/env bash
 echo "$*" >> "$CASE_DIR/calls.log"
 args="$*"
 case "$args" in
+  *"/actions/jobs/"*"/logs"*)
+    jid="\${args#*actions/jobs/}"; jid="\${jid%%/*}"
+    if [ -f "$CASE_DIR/fail-joblogs" ]; then echo "gh: simulated job log 403" >&2; exit 1; fi
+    [ -f "$CASE_DIR/joblog-$jid.txt" ] || exit 1
+    cat "$CASE_DIR/joblog-$jid.txt"
+    ;;
+  *"/actions/runs/"*"/jobs?"*)
+    run="\${args#*actions/runs/}"; run="\${run%%/*}"
+    cat "$CASE_DIR/jobs-$run.json" 2>/dev/null || exit 1
+    ;;
+  *"contents/.github/onebot/desktop-acceptance/overlay/desktop-native/internal/app?ref="*)
+    ref="\${args##*ref=}"; ref="\${ref%% *}"
+    cat "$CASE_DIR/in-gate-app-$ref.tsv" 2>/dev/null || exit 1
+    ;;
+  *"contents/.github/onebot/desktop-acceptance/overlay/desktop-native/internal/nupdate?ref="*)
+    ref="\${args##*ref=}"; ref="\${ref%% *}"
+    cat "$CASE_DIR/in-gate-nup-$ref.tsv" 2>/dev/null || exit 1
+    ;;
+  *"contents/.github/onebot/desktop-acceptance?ref="*)
+    ref="\${args##*ref=}"; ref="\${ref%% *}"
+    cat "$CASE_DIR/in-gate-top-$ref.tsv" 2>/dev/null || exit 1
+    ;;
   *"release list"*)
     if [ -f "$CASE_DIR/fail-releases" ]; then echo "gh: simulated release list failure" >&2; exit 1; fi
     cat "$CASE_DIR/releases.json" 2>/dev/null || echo "[]"
@@ -102,6 +124,10 @@ case "$args" in
     art="\${args#*actions/artifacts/}"; art="\${art%%/*}"
     cat "$CASE_DIR/art-$art.zip" 2>/dev/null
     ;;
+  *"/actions/artifacts?"*)
+    if [ -f "$CASE_DIR/fail-artifacts" ]; then echo "gh: simulated artifacts list 403" >&2; exit 1; fi
+    cat "$CASE_DIR/artifacts.json" 2>/dev/null || exit 1
+    ;;
   *"release view"*)
     if [ -f "$CASE_DIR/fail-release-view" ]; then echo "gh: simulated release view failure" >&2; exit 1; fi
     cat "$CASE_DIR/release-view.json" 2>/dev/null || exit 1
@@ -128,6 +154,13 @@ case "$args" in
   *"contents/.github/workflows/onebot-release.yml?ref="*)
     ref="\${args##*ref=}"; ref="\${ref%% *}"
     cat "$CASE_DIR/in-workflow-$ref.yml" 2>/dev/null || exit 1
+    ;;
+  *"repos/BAXUIE/alma/actions/runs/"*)
+    rest="\${args##*/actions/runs/}"
+    case "$rest" in
+      */*) echo "unexpected gh call: $args" >&2; exit 2 ;;
+    esac
+    cat "$CASE_DIR/run-$rest.json" 2>/dev/null || exit 1
     ;;
   *)
     echo "unexpected gh call: $args" >&2
@@ -164,6 +197,18 @@ function makeZip(dir, name, manifestText) {
   return zipPath;
 }
 
+function makeEvidenceZip(dir, name, evidenceText) {
+  const zipPath = path.join(dir, name);
+  const evPath = path.join(dir, `${name}.evidence.json`);
+  fs.writeFileSync(evPath, evidenceText, 'utf8');
+  const py = spawnSync(pythonExe(), ['-c',
+    'import sys, zipfile\nz = zipfile.ZipFile(sys.argv[1], "w")\nz.write(sys.argv[2], "evidence.json")\nz.close()\n',
+    zipPath, evPath], { encoding: 'utf8' });
+  assert.equal(py.status, 0, py.stderr);
+  fs.rmSync(evPath, { force: true });
+  return zipPath;
+}
+
 function futureIso(days = 7) {
   return new Date(Date.now() + days * 86400 * 1000).toISOString().replace(/\.\d+Z$/, 'Z');
 }
@@ -179,7 +224,7 @@ function slotEvidence(stdout) {
   return JSON.parse(line.slice('ONEBOT_SLOT_EVIDENCE '.length));
 }
 
-function runDedup({ event = 'schedule', schedule = '', slotRuns = [], failSlot = false, slotNow = '', runs = [], artifacts = {}, zips = {}, failRuns = false, releases = PUBLISHED, failReleases = false, releaseView = null, compareStatus = null, inputs = null, failReleaseView = false } = {}) {
+function runDedup({ event = 'schedule', schedule = '', slotRuns = [], failSlot = false, slotNow = '', runs = [], artifacts = {}, zips = {}, evidenceZips = {}, repoArtifacts = null, reuseRuns = {}, reuseJobs = {}, jobLogs = {}, upstreamTag = 'v0.4.3124', upstreamSha = UPSTREAM_SHA, failJobLogs = false, failArtifacts = false, failRuns = false, releases = PUBLISHED, failReleases = false, releaseView = null, compareStatus = null, inputs = null, failReleaseView = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wf-dedup-'));
   const bin = path.join(dir, 'bin');
   fs.mkdirSync(bin);
@@ -198,8 +243,18 @@ function runDedup({ event = 'schedule', schedule = '', slotRuns = [], failSlot =
       if (spec.releaseMjs !== undefined) fs.writeFileSync(path.join(dir, `in-releasemjs-${sha}.txt`), spec.releaseMjs, 'utf8');
       if (spec.workflow !== undefined) fs.writeFileSync(path.join(dir, `in-workflow-${sha}.yml`), spec.workflow, 'utf8');
       if (spec.patches !== undefined) fs.writeFileSync(path.join(dir, `in-patches-${sha}.tsv`), spec.patches, 'utf8');
+      if (spec.gateTop !== undefined) fs.writeFileSync(path.join(dir, `in-gate-top-${sha}.tsv`), spec.gateTop, 'utf8');
+      if (spec.gateApp !== undefined) fs.writeFileSync(path.join(dir, `in-gate-app-${sha}.tsv`), spec.gateApp, 'utf8');
+      if (spec.gateNup !== undefined) fs.writeFileSync(path.join(dir, `in-gate-nup-${sha}.tsv`), spec.gateNup, 'utf8');
     }
   }
+  if (repoArtifacts !== null) fs.writeFileSync(path.join(dir, 'artifacts.json'), JSON.stringify(repoArtifacts), 'utf8');
+  for (const [rid, spec] of Object.entries(reuseRuns)) fs.writeFileSync(path.join(dir, `run-${rid}.json`), JSON.stringify(spec), 'utf8');
+  for (const [rid, spec] of Object.entries(reuseJobs)) fs.writeFileSync(path.join(dir, `jobs-${rid}.json`), JSON.stringify(spec), 'utf8');
+  for (const [jid, text] of Object.entries(jobLogs)) fs.writeFileSync(path.join(dir, `joblog-${jid}.txt`), text, 'utf8');
+  for (const [artId, ev] of Object.entries(evidenceZips)) makeEvidenceZip(dir, `art-${artId}.zip`, typeof ev === 'string' ? ev : JSON.stringify(ev));
+  if (failJobLogs) fs.writeFileSync(path.join(dir, 'fail-joblogs'), '1');
+  if (failArtifacts) fs.writeFileSync(path.join(dir, 'fail-artifacts'), '1');
   fs.writeFileSync(path.join(dir, 'runs.tsv'),
     runs.map((r) => [r.id, r.head_sha ?? FORK_SHA, r.conclusion ?? 'success'].join('\t')).join('\n') + (runs.length ? '\n' : ''));
   for (const [runId, arts] of Object.entries(artifacts)) {
@@ -231,8 +286,11 @@ function runDedup({ event = 'schedule', schedule = '', slotRuns = [], failSlot =
     THIS_REPO: REPO,
     THIS_RUN_ID: THIS_RUN,
     FORK_SHA,
-    UPSTREAM_SHA,
-    UPSTREAM_TAG: 'v0.4.3124',
+    DEFAULT_BRANCH: 'onebot/v1',
+    ONEBOT_GH_WRAPPER: bashExe(),
+    ONEBOT_GH_SCRIPT: path.join(dir, 'bin', 'gh').replace(/\\/g, '/'),
+    UPSTREAM_SHA: upstreamSha,
+    UPSTREAM_TAG: upstreamTag,
     WORKFLOW_FILE: 'onebot-release.yml',
   };
   const p = spawnSync(bashExe(), ['case.sh'], { cwd: dir, env, encoding: 'utf8', timeout: 60000 });
@@ -283,6 +341,15 @@ function releaseView(overrides = {}) {
   };
 }
 
+const GATE_TOP = [
+  'dir\toverlay\t' + '1'.repeat(40),
+  'file\trunner.mjs\t' + '2'.repeat(40),
+  'file\trunner.test.mjs\t' + '3'.repeat(40),
+  'file\tREADME.md\t' + '4'.repeat(40),
+].join('\n') + '\n';
+const GATE_APP = 'file\tdesktop_acceptance_test.go\t' + '5'.repeat(40) + '\n';
+const GATE_NUP = 'file\tdesktop_acceptance_test.go\t' + '6'.repeat(40) + '\n';
+
 function inputSet(overrides = {}) {
   return {
     manifest: manifestText,
@@ -290,6 +357,9 @@ function inputSet(overrides = {}) {
     releaseMjs: releaseMjsText,
     workflow: wfText,
     patches: PATCHES_TSV,
+    gateTop: GATE_TOP,
+    gateApp: GATE_APP,
+    gateNup: GATE_NUP,
     ...overrides,
   };
 }
@@ -642,8 +712,8 @@ test('wiring: draft stays manual-draft-only; stable publish is its own clean job
   const draft = jobBlock('release-draft');
   assert.match(draft, /if: github\.event_name == 'workflow_dispatch' && needs\.preflight\.outputs\.release_channel == 'draft' && needs\.sign\.outputs\.signed == 'true'/);
   const stable = jobBlock('release-stable');
-  assert.match(stable, /needs: \[preflight, upstream, verify, build, sign\]/);
-  assert.match(stable, /needs\.preflight\.outputs\.release_channel == 'stable' && needs\.sign\.outputs\.signed == 'true'/);
+  assert.match(stable, /needs: \[preflight, upstream, dedup, verify, build, sign\]/);
+  assert.match(stable, /needs\.preflight\.outputs\.release_channel == 'stable' && \(needs\.sign\.outputs\.signed == 'true' \|\| needs\.dedup\.outputs\.reuse == 'true'\)/);
   assert.doesNotMatch(stable, /\n\s+environment:/);
   assert.match(stable, /verify-feed/);
   assert.match(stable, /verify-stable/);
@@ -1410,7 +1480,10 @@ test('wiring: no write-scope expansion; signing isolation and manual path unchan
   assert.match(top, /contents: read/);
   assert.doesNotMatch(top, /write/);
   const readJobs = [...wfText.matchAll(/^\s+actions:\s*read\s*$/gm)].length;
-  assert.equal(readJobs, 2, 'actions: read only on dedup and summary');
+  assert.equal(readJobs, 3, 'actions: read only on dedup, summary and release-stable');
+  const stableRead = jobBlock('release-stable');
+  assert.match(stableRead, /permissions:\s*\n\s+contents: write\s*\n\s+actions: read\s*\n/);
+  assert.doesNotMatch(stableRead, /^\s+actions:\s*write\s*$/m);
   const summaryBlk = jobBlock('summary');
   assert.match(summaryBlk, /permissions:\s*\n\s+contents: read\s*\n\s+actions: read/);
   assert.doesNotMatch(summaryBlk, /:\s*write/);
@@ -1637,4 +1710,347 @@ test('summary conflict: normal stable publish / dedup / active runs carry no con
     assert.doesNotMatch(r.summary, /conflict detected/);
     assert.doesNotMatch(r.stdout, /ONEBOT_CONFLICT_HANDOFF/);
   }
+});
+
+
+// ---------------------------------------------------------------------------
+// Cross-run reuse of an already-signed artifact (publish-phase failure only).
+// 3155 scenario: 0.4.3155-onebot.6 failed in publish (recovery module), next
+// schedule may reuse its signed artifact ONLY when every input incl. the
+// Windows desktop-acceptance gate tests is byte-identical.
+// ---------------------------------------------------------------------------
+const EV_VER = '0.4.3155-onebot.6';
+const EV_UP_TAG = 'v0.4.3155';
+const EV_ART = 'onebot-release-assets-0.4.3155-onebot.6';
+const REUSE_RUN_ID = '811';
+const manifestText3155 = JSON.stringify({
+  schema: 'alma-onebot-series/1',
+  patchVersion: '0.4.3155-onebot.6',
+  patchBaseVersion: '0.4.3155',
+  baseTag: 'v0.4.3155',
+  finalTree: '46b272d802c782e0198fcfce1907649bafc020d6',
+});
+
+function reuseEvidence(over = {}) {
+  return {
+    schemaVersion: 1,
+    runId: REUSE_RUN_ID,
+    runAttempt: 1,
+    headSha: REL_SHA,
+    upstreamTag: EV_UP_TAG,
+    upstreamSha: UPSTREAM_SHA,
+    version: EV_VER,
+    channel: 'stable',
+    decision: 'blocked',
+    reason: 'blocked: release-stable(failure)',
+    ...over,
+  };
+}
+
+function publishOkLog() {
+  return 'node trusted/.github/onebot/release-recovery.mjs publish-stable ...\n' +
+    '::error title=release recovery failed::stage=publish kind=network status=502 target=' + REL_SHA + ' branch=onebot/v1 branchMoved=false kept=alma-0.4.3155-onebot.6-win-x64.zip\n' +
+    'RELEASE_RECOVERY_RESULT {"ok":false,"kind":"network","failedAt":"publish","httpStatus":502}\n';
+}
+
+function publish403Log() {
+  return 'node trusted/.github/onebot/release-recovery.mjs publish-stable ...\n' +
+    '::error title=release recovery failed::stage=publish kind=permission status=403 target=' + REL_SHA + ' branch=onebot/v1 branchMoved=false kept=alma-0.4.3155-onebot.6-win-x64.zip\n' +
+    'RELEASE_RECOVERY_RESULT {"ok":false,"kind":"permission","failedAt":"publish","httpStatus":403}\n';
+}
+
+function reuseFixture(over = {}) {
+  const rid = over.runId ?? REUSE_RUN_ID;
+  const attempt = over.attempt ?? 1;
+  const artId = over.artId ?? '901';
+  const evArtId = over.evArtId ?? '902';
+  const headSha = over.headSha ?? REL_SHA;
+  const run = {
+    id: Number(rid),
+    run_attempt: attempt,
+    head_sha: headSha,
+    head_branch: over.headBranch ?? 'onebot/v1',
+    event: over.event ?? 'schedule',
+    path: over.path ?? '.github/workflows/onebot-release.yml',
+    conclusion: over.conclusion ?? 'failure',
+    repository: { full_name: over.repo ?? REPO },
+    head_repository: { full_name: over.headRepo ?? REPO },
+    ...(over.run || {}),
+  };
+  const steps = over.steps ?? [
+    ['Check out the release script from the default branch only', 'success'],
+    ['Download the SIGNED release assets artifact', 'success'],
+    ['Re-verify signature, public key, version and source of the bytes about to be published', 'success'],
+    ['Anti-rollback + same-version gate against published releases', 'success'],
+    ['Publish the release as the latest Release (latest feed)', over.publishStep ?? 'failure'],
+    ['Verify the published latest feed serves these exact bytes', 'skipped'],
+  ];
+  const jobs = {
+    total_count: 8,
+    jobs: [
+      summaryJob('Preflight · trigger + inputs + publish boundary', over.preflight ?? 'success'),
+      summaryJob('Resolve official baseline · pin one commit', over.upstream ?? 'success'),
+      summaryJob('Dedup · skip a scheduled run with a valid existing candidate', over.dedupJob ?? 'success'),
+      summaryJob('Patch source check + OneBot compat gate', over.verify ?? 'success'),
+      summaryJob('Windows build · candidate bundle', over.build ?? 'success'),
+      summaryJob('Sign the update asset · Ed25519 (protected)', over.sign ?? 'success'),
+      summaryJob('Draft Release (asset boundary)', over.draft ?? 'skipped'),
+      summaryJob('Publish stable release (latest feed)', over.stable ?? 'failure', steps),
+    ],
+  };
+  jobs.jobs[7].id = Number(over.stableJobId ?? '71');
+  const artifact = {
+    id: artId,
+    name: over.artifactName ?? EV_ART,
+    expired: over.expired ?? false,
+    expires_at: over.expiresAt ?? futureIso(7),
+    created_at: over.createdAt ?? '2026-12-28T00:00:00Z',
+    workflow_run: { id: Number(rid), head_sha: headSha },
+  };
+  const ev = over.evidence !== undefined ? over.evidence : reuseEvidence({ runId: rid, runAttempt: attempt, headSha });
+  const evName = over.evName ?? `release-evidence-${rid}-${attempt}`;
+  const evArts = [{ id: evArtId, name: evName, expired: over.evExpired ?? false, expires_at: futureIso(7) }];
+  const publishJobId = over.stableJobId ?? '71';
+  const base = {
+    upstreamTag: EV_UP_TAG,
+    upstreamSha: UPSTREAM_SHA,
+    releases: [],
+    runs: [],
+    releaseView: null,
+    inputs: { [REL_SHA]: inputSet({ manifest: manifestText3155 }), [FORK_SHA]: inputSet({ manifest: manifestText3155 }) },
+    repoArtifacts: { total_count: 1, artifacts: [artifact] },
+    reuseRuns: { [rid]: run },
+    reuseJobs: { [rid]: jobs },
+    jobLogs: { [publishJobId]: over.jobLog !== undefined ? over.jobLog : publishOkLog() },
+    artifacts: { [rid]: evArts },
+    evidenceZips: { [evArtId]: ev },
+  };
+  if (over.evidence === null) {
+    base.artifacts = { [rid]: [] };
+    base.evidenceZips = {};
+  }
+  if (over.artifactsInRepo !== undefined) base.repoArtifacts = over.artifactsInRepo;
+  return { ...base, ...(over.runDedup || {}) };
+}
+
+test('reuse: 0.4.3155-onebot.6 signed artifact from a publish-phase failure is reused before rebuilding', () => {
+  const r = runDedup(reuseFixture());
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.skip, 'true', `skip=${r.out.skip} reason=${r.out.reason} reuse=${r.out.reuse}`);
+  assert.equal(r.out.reuse, 'true');
+  assert.equal(r.out.reuse_run, REUSE_RUN_ID);
+  assert.equal(r.out.reuse_artifact, EV_ART);
+  assert.equal(r.out.release_tag, 'v' + EV_VER);
+  assert.equal(r.out.expected_version, EV_VER);
+  assert.equal(r.out.expected_tree, '46b272d802c782e0198fcfce1907649bafc020d6');
+  assert.equal(r.out.slot_decision, 'primary');
+  assert.match(r.out.reason, /reuse-signed/);
+  const ev = slotEvidence(r.stdout);
+  assert.equal(ev.reuse, true);
+  assert.equal(ev.reuseRun, REUSE_RUN_ID);
+  assert.equal(ev.reuseArtifact, EV_ART);
+  assert.doesNotMatch(r.calls, /workflows\/onebot-release\.yml\/runs\?head_sha/);
+  assert.match(r.calls, /actions\/jobs\/71\/logs/);
+});
+
+test('reuse: 3155 cannot bypass a newly added Windows desktop-acceptance test (gate change blocks reuse AND published-input dedup)', () => {
+  const newWinTest = { gateApp: GATE_APP + 'file\\tnew_windows_gate_test.go\\t' + '7'.repeat(40) + '\\n' };
+  const headGateChanged = { manifest: manifestText3155, ...newWinTest };
+  const relGate = { manifest: manifestText3155 };
+  let r = runDedup(reuseFixture({
+    runDedup: { inputs: { [REL_SHA]: inputSet(relGate), [FORK_SHA]: inputSet(headGateChanged) } },
+  }));
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.reuse, 'false', 'a changed Windows gate test must block reuse');
+  assert.equal(r.out.skip, 'false');
+  assert.match(r.stdout, /reuse candidate run 811 rejected: build\/sign\/gate inputs differ/);
+  // the same gate difference also blocks the input-equivalent published-release skip
+  const pub = [{ tagName: 'v' + EV_VER, isDraft: false, isPrerelease: false }];
+  r = runDedup({
+    releases: pub,
+    runs: [],
+    releaseView: releaseView({ tagName: 'v' + EV_VER, body: `Built on official upstream \`${EV_UP_TAG}\` (\`${UPSTREAM_SHA}\`)\n` }),
+    compareStatus: 'ahead',
+    upstreamTag: EV_UP_TAG,
+    inputs: { [REL_SHA]: inputSet(relGate), [FORK_SHA]: inputSet(headGateChanged) },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.skip, 'false', 'new Windows test must also block the published input-equivalent skip');
+  // sanity: identical gates still allow the reuse
+  r = runDedup(reuseFixture());
+  assert.equal(r.out.reuse, 'true');
+});
+
+test('reuse: a source run whose publish failed with 403 permission is NOT reused — no loop on the old target', () => {
+  const r = runDedup(reuseFixture({ jobLog: publish403Log() }));
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.reuse, 'false');
+  assert.equal(r.out.skip, 'false');
+  assert.match(r.stdout + r.stderr, /permission error \(HTTP 403\/401\)/);
+  // and the run does not silently skip: the full build path is taken
+  assert.match(r.out.reason, /manual run|dedup does not apply|rebuilding/);
+});
+
+test('reuse: permission-denied lookups fall back to a full build (log 403, artifacts list 403, log unreadable)', () => {
+  // 1) publish job log cannot be read (403) -> cannot rule out permission failure -> no reuse
+  let r = runDedup(reuseFixture({ runDedup: { failJobLogs: true } }));
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.reuse, 'false');
+  assert.equal(r.out.skip, 'false');
+  assert.match(r.stdout + r.stderr, /publish job log unreadable or permission denied/);
+  // 2) artifacts list is 403 -> fallback to full build, no crash, no skip
+  r = runDedup(reuseFixture({ runDedup: { failArtifacts: true } }));
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.reuse, 'false');
+  assert.equal(r.out.skip, 'false');
+  assert.match(r.stdout + r.stderr, /artifacts list unreadable or permission denied/);
+  // 3) a source run with no log at all (job id missing) still cannot be audited -> log fetch fails -> no reuse
+  r = runDedup(reuseFixture({ jobLog: '' }));
+  assert.equal(r.out.reuse, 'false');
+  assert.equal(r.out.skip, 'false');
+});
+
+test('reuse: expired artifact, missing/expired evidence, already published version and manual runs are refused', () => {
+  let r = runDedup(reuseFixture({ expired: true }));
+  assert.equal(r.out.reuse, 'false');
+  assert.equal(r.out.skip, 'false');
+  r = runDedup(reuseFixture({ expiresAt: pastIso(1) }));
+  assert.equal(r.out.reuse, 'false');
+  r = runDedup(reuseFixture({ evidence: null }));
+  assert.equal(r.out.reuse, 'false');
+  r = runDedup(reuseFixture({ evExpired: true }));
+  assert.equal(r.out.reuse, 'false');
+  r = runDedup(reuseFixture({ evName: 'release-evidence-811-9' }));
+  assert.equal(r.out.reuse, 'false');
+  r = runDedup(reuseFixture({ runDedup: { releases: [{ tagName: 'v' + EV_VER, isDraft: false, isPrerelease: false }] } }));
+  assert.equal(r.out.reuse, 'false');
+  assert.doesNotMatch(r.calls, /actions\/artifacts\?/);
+  r = runDedup(reuseFixture({ runDedup: { event: 'workflow_dispatch' } }));
+  assert.equal(r.out.reuse, 'false');
+  assert.equal(r.out.skip, 'false');
+  r = runDedup(reuseFixture({ artifactsInRepo: { total_count: 0, artifacts: [] } }));
+  assert.equal(r.out.reuse, 'false');
+  assert.equal(r.out.skip, 'false');
+});
+
+test('reuse: source run must be this repo/workflow, scheduled, on the trusted default branch, with sign success and only the publish phase failing', () => {
+  const variants = [
+    { repo: 'someone/else' },
+    { headRepo: 'someone/else' },
+    { path: '.github/workflows/other.yml' },
+    { event: 'workflow_dispatch' },
+    { headBranch: 'feature/x' },
+    { conclusion: 'success' },
+    { sign: 'failure' },
+    { build: 'failure' },
+    { stable: 'skipped' },
+    { draft: 'failure' },
+    { publishStep: 'skipped' },
+    { steps: [['Re-verify signature, public key, version and source of the bytes about to be published', 'failure'], ['Publish the release as the latest Release (latest feed)', 'skipped']] },
+    { steps: [['Anti-rollback + same-version gate against published releases', 'failure'], ['Publish the release as the latest Release (latest feed)', 'skipped']] },
+  ];
+  for (const v of variants) {
+    const r = runDedup(reuseFixture(v));
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.out.reuse, 'false', JSON.stringify(v));
+    assert.equal(r.out.skip, 'false', JSON.stringify(v));
+  }
+});
+
+test('reuse: evidence must prove runId/runAttempt/headSha/upstreamTag/upstreamSha/version and decision=blocked', () => {
+  const variants = [
+    { schemaVersion: 2 },
+    { runId: '999' },
+    { runAttempt: 2 },
+    { headSha: OTHER_SHA },
+    { upstreamTag: 'v0.4.3125' },
+    { upstreamSha: OTHER_SHA },
+    { version: '0.4.3154-onebot.6' },
+    { decision: 'published' },
+    { decision: 'dedup' },
+    { decision: 'active' },
+  ];
+  for (const v of variants) {
+    const r = runDedup(reuseFixture({ evidence: reuseEvidence(v) }));
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.out.reuse, 'false', JSON.stringify(v));
+    assert.equal(r.out.skip, 'false', JSON.stringify(v));
+  }
+  const bad = runDedup(reuseFixture({ evidence: '{not json' }));
+  assert.equal(bad.out.reuse, 'false');
+});
+
+test('summary: reuse + stable success is recorded as published (reused signed artifact); stable failure stays blocked; already published stays dedup', () => {
+  const base = {
+    DEDUP_SKIP: 'true',
+    DEDUP_REASON: 'reuse-signed: signed artifact ...',
+    REUSE: 'true',
+    REUSE_RUN: REUSE_RUN_ID,
+    REUSE_ARTIFACT: EV_ART,
+    EXPECTED_VERSION: EV_VER,
+    RESULT_VERIFY: 'skipped',
+    RESULT_BUILD: 'skipped',
+    RESULT_SIGN: 'skipped',
+    RESULT_STABLE: 'success',
+    PATCH_VERSION: '',
+    ALREADY_PUBLISHED: 'false',
+    UPSTREAM_TAG: EV_UP_TAG,
+    UPSTREAM_COMMIT: UPSTREAM_SHA,
+  };
+  let r = runSummary(base);
+  assert.equal(r.status, 0, r.stderr);
+  let ev = JSON.parse(r.raw);
+  assert.equal(ev.decision, 'published');
+  assert.match(ev.reason, /reused signed artifact/);
+  assert.equal(ev.reuse, true);
+  assert.equal(ev.reuseRun, REUSE_RUN_ID);
+  assert.equal(ev.reuseArtifact, EV_ART);
+  assert.match(r.summary, /Reused a signed artifact/);
+  assert.match(r.summary, /reused signed artifact \| `onebot-release-assets-0.4.3155-onebot.6` from run `811`/);
+  assert.match(r.summary, /published through release-recovery\.mjs/);
+  const v = validateEvidenceWithAcceptance(r.raw);
+  assert.equal(v.status, 0, v.stdout + v.stderr);
+  // stable failure on the reuse path -> blocked, never published
+  r = runSummary({ ...base, RESULT_STABLE: 'failure' });
+  ev = JSON.parse(r.raw);
+  assert.equal(ev.decision, 'blocked');
+  assert.match(ev.reason, /release-stable\(failure\)/);
+  // already published -> dedup, no reuse banner
+  r = runSummary({ ...base, ALREADY_PUBLISHED: 'true' });
+  ev = JSON.parse(r.raw);
+  assert.equal(ev.decision, 'dedup');
+  assert.doesNotMatch(r.summary, /Reused a signed artifact/);
+});
+
+test('wiring: reuse keeps release-recovery publish, the original verify-stable gate, read-only permissions and the gate fingerprint', () => {
+  const rs = jobBlock('release-stable');
+  assert.match(rs, /needs\.sign\.outputs\.signed == 'true' \|\| needs\.dedup\.outputs\.reuse == 'true'/);
+  assert.match(rs, /permissions:\n      contents: write\n      actions: read\n/);
+  assert.match(rs, /Download the SIGNED release assets artifact\n        if: needs\.dedup\.outputs\.reuse != 'true'/);
+  assert.match(rs, /Download the SIGNED release assets artifact from the reuse run\n        if: needs\.dedup\.outputs\.reuse == 'true'/);
+  assert.match(rs, /run-id: \$\{\{ needs\.dedup\.outputs\.reuse_run \}\}/);
+  assert.match(rs, /github-token: \$\{\{ secrets\.GITHUB_TOKEN \}\}/);
+  // latest recovery module stays the publisher; verify-stable / verify-feed stay
+  assert.match(rs, /node trusted\/\.github\/onebot\/release-recovery\.mjs publish-stable/);
+  assert.match(rs, /node trusted\/\.github\/onebot\/release\.mjs verify-stable/);
+  assert.match(rs, /Re-verify signature, public key, version and source of the bytes about to be published/);
+  assert.match(rs, /verify-feed[\s\S]*--version "\$\{\{ needs\.verify\.outputs\.patch_version \|\| needs\.dedup\.outputs\.expected_version \}\}"/);
+  assert.match(rs, /Verify the published latest feed serves these exact bytes/);
+  assert.match(rs, /REUSE_RUN: \$\{\{ needs\.dedup\.outputs\.reuse_run \}\}/);
+  // no write scope expansion
+  assert.equal([...wfText.matchAll(/^\s+contents:\s*write\s*$/gm)].length, 2);
+  assert.equal([...wfText.matchAll(/secrets\.ALMA_UPDATE_SIGNING_KEY/g)].length, 1);
+  const d = jobBlock('dedup');
+  assert.match(d, /reuse: \$\{\{ steps\.lookup\.outputs\.reuse \}\}/);
+  assert.match(d, /reuse_run: \$\{\{ steps\.lookup\.outputs\.reuse_run \}\}/);
+  assert.match(d, /reuse_artifact: \$\{\{ steps\.lookup\.outputs\.reuse_artifact \}\}/);
+  assert.match(d, /expected_tree: \$\{\{ steps\.lookup\.outputs\.expected_tree \}\}/);
+  assert.match(DEDUP_SCRIPT, /gate_fp_of\(\)/);
+  assert.match(DEDUP_SCRIPT, /contents\/\.github\/onebot\/desktop-acceptance\?ref=\$sha/);
+  assert.match(DEDUP_SCRIPT, /contents\/\.github\/onebot\/desktop-acceptance\/overlay\/desktop-native\/internal\/app\?ref=\$sha/);
+  assert.match(DEDUP_SCRIPT, /contents\/\.github\/onebot\/desktop-acceptance\/overlay\/desktop-native\/internal\/nupdate\?ref=\$sha/);
+  assert.match(DEDUP_SCRIPT, /publish job log unreadable or permission denied/);
+  assert.match(DEDUP_SCRIPT, /permission error \(HTTP 403\/401\)/);
+  assert.ok(DEDUP_SCRIPT.indexOf('reuse_candidates.py') < DEDUP_SCRIPT.indexOf('# 1) Successful runs'));
+  assert.match(jobBlock('summary'), /REUSE: \$\{\{ needs\.dedup\.outputs\.reuse \}\}/);
 });
