@@ -9,6 +9,15 @@ name: OneBot fork · candidate build
 #     for the whole run, and — only after every gate passed — signs the Windows
 #     update asset and publishes it as the repository's latest Release (the
 #     feed under /releases/latest/download/ is what installed apps read).
+#   * schedule (staggered catch-up checks): 06:47 and 18:47 Asia/Shanghai
+#     (UTC 22:47 / 10:47), 30 minutes after each primary slot. A catch-up run
+#     first looks at this repository's own runs of this workflow for its
+#     primary slot: if that slot already succeeded (built, or legitimately
+#     dedup-skipped) or is still queued/in progress, it skips without
+#     duplicating; only a slot with NO run (missed trigger) or a failed run
+#     proceeds — at most ONE bounded catch-up build/sign/publish per slot
+#     through the very same gates (nothing is relaxed). Primary runs and
+#     manual runs never take the catch-up branch.
 #   * workflow_dispatch: a human picks upstreamRef ("latest" or a pinned tag
 #     such as v0.4.3124) and releaseChannel:
 #       candidate = workflow artifact only, never signed;
@@ -72,8 +81,13 @@ on:
     # high-load window, where a scheduled run can be delayed or dropped.
     # GitHub may still start a scheduled run a few minutes late; the sha
     # is resolved and locked inside the run (upstream job), never assumed.
-    - cron: '17 22 * * *' # 06:17 Asia/Shanghai
-    - cron: '17 10 * * *' # 18:17 Asia/Shanghai
+    - cron: '17 22 * * *' # 06:17 Asia/Shanghai (primary)
+    - cron: '17 10 * * *' # 18:17 Asia/Shanghai (primary)
+    # Staggered catch-up checks, 30 minutes after each primary slot (still off
+    # the hour). They only rebuild a slot whose primary run was missed or
+    # failed — never one that already succeeded or is in flight.
+    - cron: '47 22 * * *' # 06:47 Asia/Shanghai (catch-up for the 06:17 slot)
+    - cron: '47 10 * * *' # 18:47 Asia/Shanghai (catch-up for the 18:17 slot)
   workflow_dispatch:
     inputs:
       upstreamRef:
@@ -156,9 +170,10 @@ jobs:
           #    - workflow_dispatch: a human pressing "Run workflow" (pinned tag
           #      or "latest"; candidate, draft or stable);
           #    - schedule: the daily 06:17 / 18:17 Asia/Shanghai auto-tracking
-          #      run. A scheduled run takes NO inputs, always builds the latest
-          #      stable tag, and is STABLE: after every gate passed it signs
-          #      and publishes the latest Release feed.
+          #      run, plus the staggered catch-up checks at 06:47 / 18:47
+          #      Asia/Shanghai. A scheduled run takes NO inputs, always builds
+          #      the latest stable tag, and is STABLE: after every gate passed
+          #      it signs and publishes the latest Release feed.
           #    Any other event, or an unexpected cron, is refused here.
           trigger="manual"
           case "$EVENT_NAME" in
@@ -166,8 +181,8 @@ jobs:
             schedule)
               trigger="schedule"
               case "${SCHEDULE:-}" in
-                '17 22 * * *'|'17 10 * * *') ;;
-                *) die "unexpected schedule '${SCHEDULE:-}': only the 06:17/18:17 Asia/Shanghai crons may run this workflow" ;;
+                '17 22 * * *'|'17 10 * * *'|'47 22 * * *'|'47 10 * * *') ;;
+                *) die "unexpected schedule '${SCHEDULE:-}': only the 06:17/18:17 Asia/Shanghai crons and their 06:47/18:47 catch-up checks may run this workflow" ;;
               esac
               [ -z "${UPSTREAM_REF:-}" ] \
                 || die "scheduled runs take no upstreamRef input; got '$UPSTREAM_REF'"
@@ -179,7 +194,7 @@ jobs:
               RELEASE_CHANNEL="stable"
               echo "trigger: schedule -> upstreamRef=latest, releaseChannel=stable (auto sign + publish latest)"
               ;;
-            *) die "only workflow_dispatch (manual) and the 06:17/18:17 Asia/Shanghai schedule may run this workflow; got '$EVENT_NAME'" ;;
+            *) die "only workflow_dispatch (manual) and the 06:17/18:17 Asia/Shanghai schedule (with its 06:47/18:47 catch-up checks) may run this workflow; got '$EVENT_NAME'" ;;
           esac
 
           # 2) Never build a fork release inside the official upstream repository.
@@ -379,6 +394,10 @@ jobs:
       skip: ${{ steps.lookup.outputs.skip }}
       prior_run: ${{ steps.lookup.outputs.prior_run }}
       reason: ${{ steps.lookup.outputs.reason }}
+      slot_decision: ${{ steps.lookup.outputs.slot_decision }}
+      slot: ${{ steps.lookup.outputs.slot }}
+      primary_run: ${{ steps.lookup.outputs.primary_run }}
+      expected_version: ${{ steps.lookup.outputs.expected_version }}
     steps:
       - name: Look for a reusable candidate (same repo, workflow, fork sha, upstream sha)
         id: lookup
@@ -386,6 +405,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
           THIS_REPO: ${{ github.repository }}
           THIS_RUN_ID: ${{ github.run_id }}
           FORK_SHA: ${{ github.sha }}
@@ -398,16 +418,55 @@ jobs:
           skip=false
           prior=""
           reason="manual run: scheduled dedup does not apply"
+          slot_decision=""
+          slot_iso=""
+          primary_state=""
+          primary_run=""
+          expected_version=""
           emit() {
             {
               echo "skip=$skip"
               echo "prior_run=$prior"
               echo "reason=$reason"
+              echo "slot_decision=$slot_decision"
+              echo "slot=$slot_iso"
+              echo "primary_state=$primary_state"
+              echo "primary_run=$primary_run"
+              echo "expected_version=$expected_version"
             } >> "$GITHUB_OUTPUT"
+            # Machine-readable slot evidence (thread #70 reads this from the
+            # run log): one JSON object per run, prefixed.
+            EV_EVENT="$EVENT_NAME" EV_SCHEDULE="${SCHEDULE:-}" EV_SLOT="$slot_iso" \
+            EV_DECISION="$slot_decision" EV_PSTATE="$primary_state" EV_PRUN="$primary_run" \
+            EV_TAG="${UPSTREAM_TAG:-}" EV_SHA="${UPSTREAM_SHA:-}" EV_VER="$expected_version" \
+            EV_SKIP="$skip" EV_REASON="$reason" EV_PRIOR="$prior" EV_RUN="$THIS_RUN_ID" \
+            EV_ATTEMPT="${GITHUB_RUN_ATTEMPT:-1}" \
+            python3 - <<'PY'
+          import json, os
+          e = os.environ
+          print("ONEBOT_SLOT_EVIDENCE " + json.dumps({
+              "schema": "alma-onebot-slot-evidence/1",
+              "runId": e.get("EV_RUN", ""),
+              "runAttempt": int(e.get("EV_ATTEMPT", "1") or "1"),
+              "event": e.get("EV_EVENT", ""),
+              "schedule": e.get("EV_SCHEDULE", ""),
+              "slotUtc": e.get("EV_SLOT", ""),
+              "slotDecision": e.get("EV_DECISION", ""),
+              "primaryState": e.get("EV_PSTATE", ""),
+              "primaryRun": e.get("EV_PRUN", ""),
+              "upstreamTag": e.get("EV_TAG", ""),
+              "upstreamSha": e.get("EV_SHA", ""),
+              "expectedVersion": e.get("EV_VER", ""),
+              "dedupSkip": e.get("EV_SKIP", "") == "true",
+              "prior": e.get("EV_PRIOR", ""),
+              "reason": e.get("EV_REASON", "")
+          }, ensure_ascii=False, separators=(",", ":")))
+          PY
           }
 
           # Manual runs are never deduplicated.
           if [ "$EVENT_NAME" != "schedule" ]; then
+            slot_decision="manual"
             echo "dedup: $reason"
             emit
             exit 0
@@ -415,6 +474,139 @@ jobs:
 
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
+
+          # 0) Staggered catch-up slots (backup crons 47 22 / 47 10 UTC).
+          #    Look at this repository's own scheduled runs of this workflow for
+          #    the primary slot being shadowed, then decide:
+          #      active  -> a run for the slot is still queued/in progress: skip
+          #                 (an active slot is never duplicated; this is NOT a
+          #                 successful publish — slot_decision=skip_active)
+          #      success -> a run for the slot already succeeded (built, or
+          #                 legitimately dedup-skipped): skip, nothing to do
+          #      failed  -> only failed/cancelled runs for the slot: proceed
+          #                 (ONE bounded catch-up through the normal gates)
+          #      missed  -> no run for the slot at all (missed trigger):
+          #                 proceed (ONE bounded catch-up)
+          #      lookup error -> proceed; the published-release dedup below
+          #                 still guards against duplicates
+          #    The slot is the most recent <backup-hour>:17 UTC at/before "now",
+          #    so a catch-up started after UTC midnight still looks at the
+          #    previous UTC day's primary slot. Primary crons never enter this
+          #    branch (slot_decision=primary).
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            case "${SCHEDULE:-}" in
+              '47 22 * * *'|'47 10 * * *')
+                read -r slot_iso slot_from now_iso <<< "$(python3 - "$SCHEDULE" <<'PY'
+          import datetime, os, re, sys
+          m = re.match(r"^(\d+) (\d+) \* \* \*$", sys.argv[1])
+          bhour = int(m.group(2))
+          now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+          override = os.environ.get("ONEBOT_SLOT_NOW", "")
+          if override:
+              now = datetime.datetime.strptime(override, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+          slot = now.replace(hour=bhour, minute=17, second=0)
+          if slot > now:
+              slot -= datetime.timedelta(days=1)
+          f = lambda d: d.strftime("%Y-%m-%dT%H:%M:%SZ")
+          print(f(slot), f(slot - datetime.timedelta(minutes=10)), f(now))
+          PY
+          )"
+                if ! slot_runs="$(gh api "repos/$THIS_REPO/actions/workflows/$WORKFLOW_FILE/runs?event=schedule&created=%3E%3D${slot_from}&per_page=100" \
+                    --jq '.workflow_runs[] | [.id,.status,(.conclusion // ""),.created_at] | @tsv' 2> "$tmp/slot.err")"; then
+                  slot_decision="catchup_lookup_error"
+                  primary_state="unknown"
+                  skip=false
+                  reason="catch-up: could not read slot runs for $slot_iso ($(tail -c 200 "$tmp/slot.err" | tr '\n' ' ')); proceeding, published-release dedup still guards"
+                  echo "::warning title=slot catch-up::could not read slot runs for $slot_iso; catch-up proceeds"
+                else
+                  active=0
+                  active_run=""
+                  active_status=""
+                  succeeded=0
+                  succeeded_run=""
+                  failed_list=""
+                  while IFS=$'\t' read -r rid rstatus rconcl rcreated; do
+                    [ -n "${rid:-}" ] || continue
+                    [ "$rid" != "$THIS_RUN_ID" ] || continue
+                    case "$rstatus" in
+                      completed)
+                        if [ "$rconcl" = "success" ]; then
+                          succeeded=1
+                          succeeded_run="$rid"
+                        else
+                          failed_list="${failed_list}${failed_list:+, }${rid}:${rconcl:-unknown}"
+                        fi
+                        ;;
+                      *)
+                        active=1
+                        active_status="$rstatus"
+                        active_run="$rid"
+                        ;;
+                    esac
+                  done <<< "$slot_runs"
+
+                  if [ "$active" = "1" ]; then
+                    slot_decision="skip_active"
+                    primary_state="active"
+                    primary_run="$active_run"
+                    skip=true
+                    reason="catch-up skipped: slot $slot_iso already has run $active_run ($active_status); an active slot is never duplicated (not a publish)"
+                    echo "::notice title=slot catch-up::slot $slot_iso has run $active_run ($active_status); skipping, not duplicating"
+                  elif [ "$succeeded" = "1" ]; then
+                    slot_decision="skip_succeeded"
+                    primary_state="success"
+                    primary_run="$succeeded_run"
+                    skip=true
+                    reason="catch-up skipped: slot $slot_iso already succeeded (run $succeeded_run); nothing to catch up"
+                    echo "::notice title=slot catch-up::slot $slot_iso already succeeded (run $succeeded_run); skipping catch-up"
+                  elif [ -n "$failed_list" ]; then
+                    slot_decision="catchup_failed_primary"
+                    primary_state="failed"
+                    primary_run="${failed_list%%:*}"
+                    skip=false
+                    reason="catch-up: slot $slot_iso primary run(s) failed ($failed_list); bounded catch-up retry proceeds"
+                    echo "::warning title=slot catch-up::slot $slot_iso primary run(s) failed ($failed_list); catch-up retry proceeds"
+                  else
+                    slot_decision="catchup_missed"
+                    primary_state="missing"
+                    primary_run=""
+                    skip=false
+                    reason="catch-up: slot $slot_iso has NO scheduled run (missed trigger); bounded catch-up retry proceeds"
+                    echo "::warning title=slot catch-up::slot $slot_iso has NO scheduled run (missed trigger); catch-up retry proceeds"
+                  fi
+                fi
+
+                if [ "$skip" = "true" ]; then
+                  echo "dedup: skip=$skip reason=$reason"
+                  emit
+                  exit 0
+                fi
+                ;;
+              *) slot_decision="primary" ;;
+            esac
+          fi
+
+          # Expected release version for the resolved upstream tag: the
+          # manifest's -onebot.N suffix applied to the upstream version. This
+          # is evidence only; it never decides a skip.
+          if gh api "repos/$THIS_REPO/contents/.github/onebot/series-manifest.json?ref=$FORK_SHA" \
+               -H "Accept: application/vnd.github.raw" > "$tmp/manifest_ev.json" 2>/dev/null; then
+            expected_version="$(python3 - "$tmp/manifest_ev.json" "$UPSTREAM_TAG" <<'PY'
+          import json, sys
+          try:
+              m = json.load(open(sys.argv[1], encoding="utf-8"))
+              base = str(m.get("patchBaseVersion") or "")
+              full = str(m.get("patchVersion") or "")
+              if not base or not full.startswith(base) or full == base:
+                  sys.exit(1)
+              suffix = full[len(base):]
+              up = sys.argv[2][1:] if sys.argv[2].startswith("v") else sys.argv[2]
+              print(up + suffix)
+          except Exception:
+              sys.exit(1)
+          PY
+          )" || expected_version=""
+          fi
 
           # 0) Published releases (non-draft). A candidate artifact alone does
           #    not make a scheduled run redundant: the version for this upstream
@@ -659,6 +851,9 @@ jobs:
             fi
           fi
 
+          if [ -n "$slot_decision" ] && [ "$slot_decision" != "primary" ] && [ "$slot_decision" != "manual" ]; then
+            reason="$slot_decision | $reason"
+          fi
           echo "dedup: skip=$skip reason=$reason"
           emit
 
@@ -1664,6 +1859,13 @@ jobs:
           DEDUP_SKIP: ${{ needs.dedup.outputs.skip }}
           DEDUP_PRIOR_RUN: ${{ needs.dedup.outputs.prior_run }}
           DEDUP_REASON: ${{ needs.dedup.outputs.reason }}
+          SLOT_DECISION: ${{ needs.dedup.outputs.slot_decision }}
+          SLOT: ${{ needs.dedup.outputs.slot }}
+          PRIMARY_RUN: ${{ needs.dedup.outputs.primary_run }}
+          EXPECTED_VERSION: ${{ needs.dedup.outputs.expected_version }}
+          SCHEDULE: ${{ github.event.schedule }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          HEAD_SHA: ${{ github.sha }}
           RESULT_VERIFY: ${{ needs.verify.result }}
           RESULT_BUILD: ${{ needs.build.result }}
           RESULT_SIGN: ${{ needs.sign.result }}
@@ -1688,6 +1890,9 @@ jobs:
             echo "| official baseline (sha locked) | \`${UPSTREAM_TAG:-n/a}\` = \`${UPSTREAM_COMMIT:-n/a}\` |"
             echo "| patch version | \`${PATCH_VERSION:-n/a}\` |"
             echo "| channel | \`${CHANNEL:-n/a}\` |"
+            echo "| schedule / slot | \`${SCHEDULE:-manual}\`${SLOT:+ (slot $SLOT)} |"
+            echo "| slot decision | \`${SLOT_DECISION:-n/a}\` |"
+            echo "| expected version | \`${EXPECTED_VERSION:-${PATCH_VERSION:-n/a}}\` |"
             echo "| artifact | \`${ARTIFACT:-none}\` |"
             echo ""
             echo "| stage | result |"
@@ -1782,3 +1987,118 @@ jobs:
             echo "> It installs **nothing**, on **no** machine."
             echo "> A stable release is downloaded and installed only when a human confirms in the updater."
           } >> "$GITHUB_STEP_SUMMARY"
+
+          # ---- staggered catch-up visibility (primary slot missed / active) --
+          case "${SLOT_DECISION:-}" in
+            catchup_missed)
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              echo "### Staggered catch-up: the primary slot was MISSED" >> "$GITHUB_STEP_SUMMARY"
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              echo "- slot \`$SLOT\` had NO scheduled primary run (missed trigger); this staggered catch-up is the single bounded retry" >> "$GITHUB_STEP_SUMMARY"
+              echo "- it ran the same gates: the result shown above is the catch-up result" >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            catchup_failed_primary)
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              echo "### Staggered catch-up: the primary slot run FAILED — bounded retry" >> "$GITHUB_STEP_SUMMARY"
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              echo "- slot \`$SLOT\` primary run: \`$PRIMARY_RUN\` (failed); this catch-up is the single bounded retry, same gates apply" >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            skip_active)
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              echo "### Staggered catch-up: skipped — the slot is ACTIVE" >> "$GITHUB_STEP_SUMMARY"
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              echo "- slot \`$SLOT\` already has in-flight run \`$PRIMARY_RUN\`; skipped without rebuilding" >> "$GITHUB_STEP_SUMMARY"
+              echo "- this run is NOT a successful publish (evidence decision=\`active\`)" >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            skip_succeeded)
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              echo "### Staggered catch-up: skipped — the slot already SUCCEEDED" >> "$GITHUB_STEP_SUMMARY"
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              echo "- slot \`$SLOT\` already succeeded (run \`$PRIMARY_RUN\`); nothing rebuilt" >> "$GITHUB_STEP_SUMMARY"
+              ;;
+          esac
+
+          # ---- machine-readable release evidence (thread #70 contract) -------
+          decision="blocked"
+          ev_reason="blocked:${blocked:- preflight or upstream failed}"
+          if [ -z "$blocked" ]; then
+            if [ "${DEDUP_SKIP:-false}" = "true" ]; then
+              if [ "${SLOT_DECISION:-}" = "skip_active" ]; then
+                decision="active"
+                ev_reason="staggered catch-up skipped: slot $SLOT still has active run $PRIMARY_RUN (not a publish)"
+              else
+                decision="dedup"
+                ev_reason="${DEDUP_REASON:-dedup skip}"
+              fi
+            elif [ "${CHANNEL:-}" = "draft" ]; then
+              decision="draft"
+              ev_reason="signed DRAFT release created (not published)"
+            elif [ "${CHANNEL:-}" = "stable" ]; then
+              if [ "${ALREADY_PUBLISHED:-false}" = "true" ]; then
+                decision="dedup"
+                ev_reason="same version already published (no duplicate)"
+              else
+                decision="published"
+                ev_reason="signed stable release published as latest"
+              fi
+            elif [ "${CHANNEL:-}" = "candidate" ]; then
+              decision="candidate"
+              ev_reason="candidate built (unsigned artifact only, nothing published)"
+            else
+              decision="blocked"
+              ev_reason="blocked: unknown channel"
+            fi
+          fi
+          version="${PATCH_VERSION:-${EXPECTED_VERSION:-}}"
+          version="${version#v}"
+          mkdir -p release-evidence
+          EV_DECISION="$decision" EV_REASON="$ev_reason" \
+          EV_RUN_ID="${GITHUB_RUN_ID:-}" EV_RUN_ATTEMPT="${RUN_ATTEMPT:-${GITHUB_RUN_ATTEMPT:-1}}" \
+          EV_HEAD="${HEAD_SHA:-}" EV_TAG="${UPSTREAM_TAG:-}" EV_SHA="${UPSTREAM_COMMIT:-}" \
+          EV_VERSION="$version" EV_CHANNEL="${CHANNEL:-}" \
+          EV_SLOT_DECISION="${SLOT_DECISION:-}" EV_SLOT="${SLOT:-}" EV_PRIMARY_RUN="${PRIMARY_RUN:-}" \
+          python3 - <<'PY'
+          import json, os
+          e = os.environ
+          try:
+              attempt = int(e.get("EV_RUN_ATTEMPT", "1") or "1")
+          except Exception:
+              attempt = 1
+          ev = {
+              "schemaVersion": 1,
+              "runId": str(e.get("EV_RUN_ID", "")),
+              "runAttempt": attempt,
+              "headSha": e.get("EV_HEAD", ""),
+              "upstreamTag": e.get("EV_TAG", ""),
+              "upstreamSha": e.get("EV_SHA", ""),
+              "version": (e.get("EV_VERSION", "") or "").lstrip("v"),
+              "channel": e.get("EV_CHANNEL", ""),
+              "decision": e.get("EV_DECISION", ""),
+              "reason": e.get("EV_REASON", ""),
+              "slotDecision": e.get("EV_SLOT_DECISION", ""),
+              "slotUtc": e.get("EV_SLOT", ""),
+              "primaryRun": e.get("EV_PRIMARY_RUN", ""),
+          }
+          text = json.dumps(ev, ensure_ascii=False, separators=(",", ":"))
+          with open("release-evidence/evidence.json", "w", encoding="utf-8", newline="\n") as fh:
+              fh.write(text + "\n")
+          print("ONEBOT_RELEASE_EVIDENCE " + text)
+          PY
+          {
+            echo ""
+            echo "### Release evidence (machine-readable)"
+            echo ""
+            echo "Artifact: \`release-evidence-${GITHUB_RUN_ID:-0}-${RUN_ATTEMPT:-1}\` → \`evidence.json\`"
+            echo ""
+            echo '```json'
+            cat release-evidence/evidence.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the machine-readable release evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release-evidence
+          retention-days: 14
+          if-no-files-found: error

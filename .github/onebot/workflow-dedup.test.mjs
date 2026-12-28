@@ -79,8 +79,16 @@ case "$args" in
     cat "$CASE_DIR/releases.json" 2>/dev/null || echo "[]"
     ;;
   *"/actions/workflows/"*"/runs?"*)
-    if [ -f "$CASE_DIR/fail-runs" ]; then echo "gh: simulated API failure" >&2; exit 1; fi
-    cat "$CASE_DIR/runs.tsv" 2>/dev/null
+    case "$args" in
+      *"created="*)
+        if [ -f "$CASE_DIR/fail-slot" ]; then echo "gh: simulated slot lookup failure" >&2; exit 1; fi
+        cat "$CASE_DIR/slot-runs.tsv" 2>/dev/null
+        ;;
+      *)
+        if [ -f "$CASE_DIR/fail-runs" ]; then echo "gh: simulated API failure" >&2; exit 1; fi
+        cat "$CASE_DIR/runs.tsv" 2>/dev/null
+        ;;
+    esac
     ;;
   *"/actions/runs/"*"/artifacts?"*)
     run="\${args#*actions/runs/}"; run="\${run%%/*}"
@@ -158,8 +166,16 @@ function futureIso(days = 7) {
 function pastIso(days = 1) {
   return new Date(Date.now() - days * 86400 * 1000).toISOString().replace(/\.\d+Z$/, 'Z');
 }
+function isoAt(now) {
+  return now || futureIso(1);
+}
+function slotEvidence(stdout) {
+  const line = stdout.split(/\r?\n/).find((l) => l.startsWith('ONEBOT_SLOT_EVIDENCE '));
+  assert.ok(line, 'slot evidence line missing from dedup stdout');
+  return JSON.parse(line.slice('ONEBOT_SLOT_EVIDENCE '.length));
+}
 
-function runDedup({ event = 'schedule', runs = [], artifacts = {}, zips = {}, failRuns = false, releases = PUBLISHED, failReleases = false, releaseView = null, compareStatus = null, inputs = null, failReleaseView = false } = {}) {
+function runDedup({ event = 'schedule', schedule = '', slotRuns = [], failSlot = false, slotNow = '', runs = [], artifacts = {}, zips = {}, failRuns = false, releases = PUBLISHED, failReleases = false, releaseView = null, compareStatus = null, inputs = null, failReleaseView = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wf-dedup-'));
   const bin = path.join(dir, 'bin');
   fs.mkdirSync(bin);
@@ -190,6 +206,9 @@ function runDedup({ event = 'schedule', runs = [], artifacts = {}, zips = {}, fa
     makeZip(dir, `art-${artId}.zip`, spec === null ? null : (typeof spec === 'string' ? spec : manifest(UPSTREAM_SHA)));
   }
   if (failRuns) fs.writeFileSync(path.join(dir, 'fail-runs'), '1');
+  if (failSlot) fs.writeFileSync(path.join(dir, 'fail-slot'), '1');
+  fs.writeFileSync(path.join(dir, 'slot-runs.tsv'),
+    slotRuns.map((r) => [r.id, r.status ?? 'completed', r.conclusion ?? '', r.created_at ?? isoAt(slotNow)].join('\t')).join('\n') + (slotRuns.length ? '\n' : ''));
   const wrapper = [
     '#!/usr/bin/env bash',
     'export PATH="$PWD/bin:$PATH"',
@@ -202,6 +221,9 @@ function runDedup({ event = 'schedule', runs = [], artifacts = {}, zips = {}, fa
     ...process.env,
     CASE_DIR: dir.replace(/\\/g, '/'),
     EVENT_NAME: event,
+    SCHEDULE: schedule,
+    ONEBOT_SLOT_NOW: slotNow,
+    GITHUB_RUN_ATTEMPT: '1',
     THIS_REPO: REPO,
     THIS_RUN_ID: THIS_RUN,
     FORK_SHA,
@@ -572,8 +594,11 @@ test('wiring: verify is skipped only by dedup skip and still needs preflight+ups
 test('wiring: schedule keeps both Beijing-time crons (off the hour) and no push/pull_request trigger', () => {
   assert.match(wfText, /- cron: '17 22 \* \* \*'/);
   assert.match(wfText, /- cron: '17 10 \* \* \*'/);
+  // Staggered catch-up checks sit 30 minutes after each primary slot.
+  assert.match(wfText, /- cron: '47 22 \* \* \*'/);
+  assert.match(wfText, /- cron: '47 10 \* \* \*'/);
   // The preflight guard must accept exactly the same crons the workflow declares.
-  assert.match(wfText, /'17 22 \* \* \*'\|'17 10 \* \* \*'\) ;;/);
+  assert.match(wfText, /'17 22 \* \* \*'\|'17 10 \* \* \*'\|'47 22 \* \* \*'\|'47 10 \* \* \*'\) ;;/);
   const onBlock = wfText.match(/^on:\n([\s\S]*?)^permissions:/m);
   assert.ok(onBlock);
   assert.doesNotMatch(onBlock[1], /^\s+push:/m);
@@ -762,4 +787,355 @@ test('refuse-published: a draft of the same version is only refreshed, not refus
   const r = runReleaseMjs(['refuse-published', '--releases', file, '--tag', 'v0.4.3124-onebot.6', '--version', '0.4.3124-onebot.6']);
   fs.rmSync(dir, { recursive: true, force: true });
   assert.equal(r.status, 0, r.stderr);
+});
+
+// ---------------------------------------------------------------------------
+// Staggered catch-up checks (backup crons 47 22 / 47 10 UTC, 30 min after the
+// primary slots). A catch-up proceeds ONLY when its primary slot has no run
+// (missed trigger) or only failed runs; an active or already-succeeded slot is
+// never duplicated.
+// ---------------------------------------------------------------------------
+
+const BACKUP_A = '47 22 * * *';
+const BACKUP_B = '47 10 * * *';
+const PRIMARY_A = '17 22 * * *';
+const SLOT_NOW_A = '2026-12-27T22:47:00Z';
+const SLOT_A = '2026-12-27T22:17:00Z';
+
+test('catch-up: backup slot with no primary run (missed trigger) proceeds', () => {
+  const r = runDedup({
+    schedule: BACKUP_A,
+    slotNow: SLOT_NOW_A,
+    slotRuns: [],
+    inputs: { [FORK_SHA]: { manifest: manifestText } },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.skip, 'false');
+  assert.equal(r.out.slot_decision, 'catchup_missed');
+  assert.equal(r.out.slot, SLOT_A);
+  assert.equal(r.out.primary_state, 'missing');
+  assert.equal(r.out.expected_version, '0.4.3124-onebot.6');
+  assert.match(r.stdout, /::warning title=slot catch-up::slot 2026-12-27T22:17:00Z has NO scheduled run \(missed trigger\)/);
+  const ev = slotEvidence(r.stdout);
+  assert.equal(ev.schema, 'alma-onebot-slot-evidence/1');
+  assert.equal(ev.runId, THIS_RUN);
+  assert.equal(ev.runAttempt, 1);
+  assert.equal(ev.schedule, BACKUP_A);
+  assert.equal(ev.slotUtc, SLOT_A);
+  assert.equal(ev.slotDecision, 'catchup_missed');
+  assert.equal(ev.primaryState, 'missing');
+  assert.equal(ev.upstreamTag, 'v0.4.3124');
+  assert.equal(ev.upstreamSha, UPSTREAM_SHA);
+  assert.equal(ev.expectedVersion, '0.4.3124-onebot.6');
+  assert.equal(ev.dedupSkip, false);
+  assert.match(r.calls, /event=schedule&created=%3E%3D2026-12-27T22:07:00Z/);
+});
+
+test('catch-up: an ACTIVE primary slot is skipped, never duplicated (not a publish)', () => {
+  const r = runDedup({
+    schedule: BACKUP_A,
+    slotNow: SLOT_NOW_A,
+    slotRuns: [{ id: '7001', status: 'in_progress' }],
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.skip, 'true');
+  assert.equal(r.out.slot_decision, 'skip_active');
+  assert.equal(r.out.primary_state, 'active');
+  assert.equal(r.out.primary_run, '7001');
+  assert.match(r.out.reason, /already has run 7001 \(in_progress\).*not a publish/);
+  assert.match(r.stdout, /::notice title=slot catch-up::/);
+  assert.doesNotMatch(r.calls, /release list/, 'active skip never reaches the published-release lookup');
+  const ev = slotEvidence(r.stdout);
+  assert.equal(ev.slotDecision, 'skip_active');
+  assert.equal(ev.primaryRun, '7001');
+  assert.equal(ev.dedupSkip, true);
+});
+
+test('catch-up: a queued primary slot is treated as active too', () => {
+  const r = runDedup({ schedule: BACKUP_B, slotNow: '2026-12-27T10:47:00Z', slotRuns: [{ id: '7006', status: 'queued' }] });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.skip, 'true');
+  assert.equal(r.out.slot_decision, 'skip_active');
+  assert.equal(r.out.primary_state, 'active');
+});
+
+test('catch-up: a primary slot that already succeeded (built or legit dedup) is skipped', () => {
+  const r = runDedup({
+    schedule: BACKUP_A,
+    slotNow: SLOT_NOW_A,
+    slotRuns: [{ id: '7002', status: 'completed', conclusion: 'success' }],
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.skip, 'true');
+  assert.equal(r.out.slot_decision, 'skip_succeeded');
+  assert.equal(r.out.primary_state, 'success');
+  assert.equal(r.out.primary_run, '7002');
+  assert.match(r.out.reason, /already succeeded \(run 7002\)/);
+});
+
+test('catch-up: a failed primary slot proceeds as the one bounded retry', () => {
+  const r = runDedup({
+    schedule: BACKUP_A,
+    slotNow: SLOT_NOW_A,
+    slotRuns: [{ id: '7003', status: 'completed', conclusion: 'failure' }],
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.skip, 'false');
+  assert.equal(r.out.slot_decision, 'catchup_failed_primary');
+  assert.equal(r.out.primary_state, 'failed');
+  assert.equal(r.out.primary_run, '7003');
+  assert.match(r.stdout, /::warning title=slot catch-up::slot 2026-12-27T22:17:00Z primary run\(s\) failed \(7003:failure\)/);
+  const ev = slotEvidence(r.stdout);
+  assert.equal(ev.slotDecision, 'catchup_failed_primary');
+  assert.equal(ev.dedupSkip, false);
+});
+
+test('catch-up: cancelled / timed_out primary runs also count as failed -> retry', () => {
+  const r = runDedup({
+    schedule: BACKUP_A,
+    slotNow: SLOT_NOW_A,
+    slotRuns: [
+      { id: '7004', status: 'completed', conclusion: 'cancelled' },
+      { id: '7005', status: 'completed', conclusion: 'timed_out' },
+    ],
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.skip, 'false');
+  assert.equal(r.out.slot_decision, 'catchup_failed_primary');
+  assert.match(r.out.reason, /7004:cancelled, 7005:timed_out/);
+});
+
+test('catch-up: the current run id is never counted as its own primary', () => {
+  const r = runDedup({
+    schedule: BACKUP_A,
+    slotNow: SLOT_NOW_A,
+    slotRuns: [{ id: THIS_RUN, status: 'completed', conclusion: 'success' }],
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.slot_decision, 'catchup_missed');
+  assert.equal(r.out.skip, 'false');
+});
+
+test('catch-up: slot lookup error proceeds (bounded retry) and warns', () => {
+  const r = runDedup({ schedule: BACKUP_A, slotNow: SLOT_NOW_A, failSlot: true });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.skip, 'false');
+  assert.equal(r.out.slot_decision, 'catchup_lookup_error');
+  assert.equal(r.out.primary_state, 'unknown');
+  assert.match(r.stdout, /::warning title=slot catch-up::could not read slot runs/);
+});
+
+test('catch-up: a backup delayed past UTC midnight still looks at the previous UTC day', () => {
+  const r = runDedup({
+    schedule: BACKUP_A,
+    slotNow: '2026-12-28T00:20:00Z',
+    slotRuns: [{ id: '7007', status: 'completed', conclusion: 'success' }],
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.slot, '2026-12-27T22:17:00Z');
+  assert.equal(r.out.slot_decision, 'skip_succeeded');
+  assert.equal(r.out.skip, 'true');
+  assert.match(r.calls, /created=%3E%3D2026-12-27T22:07:00Z/);
+});
+
+test('catch-up: primary cron and manual runs never take the catch-up branch', () => {
+  const p = runDedup({ schedule: PRIMARY_A, slotNow: SLOT_NOW_A, slotRuns: [{ id: '1', status: 'completed', conclusion: 'success' }] });
+  assert.equal(p.status, 0, p.stderr);
+  assert.equal(p.out.slot_decision, 'primary');
+  assert.equal(p.out.skip, 'false');
+  assert.doesNotMatch(p.calls, /created=/);
+  const ev = slotEvidence(p.stdout);
+  assert.equal(ev.slotDecision, 'primary');
+  const m = runDedup({ event: 'workflow_dispatch', schedule: BACKUP_A, slotRuns: [] });
+  assert.equal(m.status, 0, m.stderr);
+  assert.equal(m.out.slot_decision, 'manual');
+  assert.equal(m.calls.trim(), '');
+});
+
+test('catch-up: a missed slot that is already published is still deduped (legit dedup wins)', () => {
+  const r = runEquivDedup({ schedule: BACKUP_B, slotNow: '2026-12-27T10:47:00Z', slotRuns: [] });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.skip, 'true');
+  assert.equal(r.out.slot_decision, 'catchup_missed');
+  assert.equal(r.out.prior_run, 'v0.4.3124-onebot.6');
+  assert.match(r.out.reason, /^catchup_missed \| input-equivalent published release/);
+});
+
+// ---------------------------------------------------------------------------
+// Summary job: slot visibility + the release evidence contract
+// (artifact release-evidence-<run_id>-<run_attempt>/evidence.json).
+// ---------------------------------------------------------------------------
+const SUMMARY_SCRIPT = extractStepRun('Write the run summary');
+
+function runSummary(overrides = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wf-sum-'));
+  fs.writeFileSync(path.join(dir, 'summary.sh'), SUMMARY_SCRIPT + '\n', 'utf8');
+  const env = {
+    ...process.env,
+    EVENT_NAME: 'schedule',
+    TRIGGER: 'schedule',
+    RESULT_PREFLIGHT: 'success',
+    RESULT_UPSTREAM: 'success',
+    RESULT_DEDUP: 'success',
+    DEDUP_SKIP: 'false',
+    DEDUP_PRIOR_RUN: '',
+    DEDUP_REASON: '',
+    SLOT_DECISION: '',
+    SLOT: '',
+    PRIMARY_RUN: '',
+    EXPECTED_VERSION: '',
+    SCHEDULE: '',
+    RUN_ATTEMPT: '1',
+    HEAD_SHA: FORK_SHA,
+    RESULT_VERIFY: 'success',
+    RESULT_BUILD: 'success',
+    RESULT_SIGN: 'success',
+    RESULT_DRAFT: 'skipped',
+    RESULT_STABLE: 'success',
+    ALREADY_PUBLISHED: 'false',
+    CHANNEL: 'stable',
+    UPSTREAM_TAG: 'v0.4.3124',
+    UPSTREAM_COMMIT: UPSTREAM_SHA,
+    PATCH_VERSION: '0.4.3124-onebot.6',
+    ARTIFACT: 'onebot-candidate-0.4.3124-onebot.6',
+    SIGNED: 'true',
+    GITHUB_STEP_SUMMARY: path.join(dir, 'summary.md'),
+    GITHUB_RUN_ID: '424242',
+    GITHUB_RUN_ATTEMPT: '1',
+    ...overrides,
+  };
+  fs.writeFileSync(env.GITHUB_STEP_SUMMARY, '', 'utf8');
+  const p = spawnSync(bashExe(), ['summary.sh'], { cwd: dir, env, encoding: 'utf8', timeout: 60000 });
+  const summary = fs.existsSync(env.GITHUB_STEP_SUMMARY) ? fs.readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8') : '';
+  const evPath = path.join(dir, 'release-evidence', 'evidence.json');
+  const raw = fs.existsSync(evPath) ? fs.readFileSync(evPath, 'utf8') : '';
+  fs.rmSync(dir, { recursive: true, force: true });
+  return { status: p.status, stdout: p.stdout || '', stderr: p.stderr || '', summary, raw };
+}
+
+test('summary evidence: published stable release -> decision=published with the contract fields', () => {
+  const r = runSummary();
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /ONEBOT_RELEASE_EVIDENCE \{/);
+  const ev = JSON.parse(r.raw);
+  assert.equal(ev.schemaVersion, 1);
+  assert.equal(ev.runId, '424242');
+  assert.equal(typeof ev.runId, 'string');
+  assert.equal(ev.runAttempt, 1);
+  assert.equal(typeof ev.runAttempt, 'number');
+  assert.equal(ev.headSha, FORK_SHA);
+  assert.equal(ev.upstreamTag, 'v0.4.3124');
+  assert.equal(ev.upstreamSha, UPSTREAM_SHA);
+  assert.equal(ev.version, '0.4.3124-onebot.6');
+  assert.equal(ev.channel, 'stable');
+  assert.equal(ev.decision, 'published');
+  assert.match(ev.reason, /published as latest/);
+  assert.match(r.summary, /```json/);
+  assert.match(r.summary, /release-evidence-424242-1/);
+});
+
+test('summary evidence: dedup skip -> decision=dedup with the dedup reason', () => {
+  const r = runSummary({
+    DEDUP_SKIP: 'true',
+    DEDUP_REASON: 'input-equivalent published release v0.4.3124-onebot.6 ...',
+    RESULT_VERIFY: 'skipped',
+    RESULT_BUILD: 'skipped',
+    RESULT_SIGN: 'skipped',
+    RESULT_STABLE: 'skipped',
+    PATCH_VERSION: '',
+    EXPECTED_VERSION: '0.4.3124-onebot.6',
+  });
+  assert.equal(r.status, 0, r.stderr);
+  const ev = JSON.parse(r.raw);
+  assert.equal(ev.decision, 'dedup');
+  assert.match(ev.reason, /input-equivalent/);
+  assert.equal(ev.version, '0.4.3124-onebot.6');
+});
+
+test('summary evidence: backup skipped because the slot is ACTIVE -> decision=active, not a publish', () => {
+  const r = runSummary({
+    SCHEDULE: BACKUP_A,
+    SLOT_DECISION: 'skip_active',
+    SLOT: SLOT_A,
+    PRIMARY_RUN: '7001',
+    DEDUP_SKIP: 'true',
+    DEDUP_REASON: 'catch-up skipped: slot 2026-12-27T22:17:00Z already has run 7001 (in_progress); an active slot is never duplicated (not a publish)',
+    EXPECTED_VERSION: '0.4.3124-onebot.6',
+    RESULT_VERIFY: 'skipped',
+    RESULT_BUILD: 'skipped',
+    RESULT_SIGN: 'skipped',
+    RESULT_STABLE: 'skipped',
+    PATCH_VERSION: '',
+  });
+  assert.equal(r.status, 0, r.stderr);
+  const ev = JSON.parse(r.raw);
+  assert.equal(ev.decision, 'active');
+  assert.match(ev.reason, /active|in_progress/);
+  assert.equal(ev.slotDecision, 'skip_active');
+  assert.match(r.summary, /skipped — the slot is ACTIVE/);
+  assert.match(r.summary, /NOT a successful publish/);
+});
+
+test('summary evidence: missed-trigger catch-up and failed-primary catch-up are visible in the summary', () => {
+  const missed = runSummary({
+    SCHEDULE: BACKUP_A,
+    SLOT_DECISION: 'catchup_missed',
+    SLOT: SLOT_A,
+  });
+  assert.equal(missed.status, 0, missed.stderr);
+  assert.match(missed.summary, /the primary slot was MISSED/);
+  assert.equal(JSON.parse(missed.raw).decision, 'published');
+  const failed = runSummary({
+    SCHEDULE: BACKUP_A,
+    SLOT_DECISION: 'catchup_failed_primary',
+    SLOT: SLOT_A,
+    PRIMARY_RUN: '7003',
+  });
+  assert.equal(failed.status, 0, failed.stderr);
+  assert.match(failed.summary, /primary run: `7003` \(failed\)/);
+});
+
+test('summary evidence: candidate / draft / blocked decisions', () => {
+  const cand = runSummary({
+    EVENT_NAME: 'workflow_dispatch',
+    TRIGGER: 'manual',
+    CHANNEL: 'candidate',
+    SCHEDULE: '',
+    RESULT_SIGN: 'skipped',
+    RESULT_STABLE: 'skipped',
+    SIGNED: 'false',
+  });
+  assert.equal(cand.status, 0, cand.stderr);
+  assert.equal(JSON.parse(cand.raw).decision, 'candidate');
+  const draft = runSummary({
+    EVENT_NAME: 'workflow_dispatch',
+    TRIGGER: 'manual',
+    CHANNEL: 'draft',
+    SCHEDULE: '',
+    RESULT_DRAFT: 'success',
+    RESULT_STABLE: 'skipped',
+  });
+  assert.equal(draft.status, 0, draft.stderr);
+  assert.equal(JSON.parse(draft.raw).decision, 'draft');
+  const blocked = runSummary({
+    RESULT_VERIFY: 'failure',
+    RESULT_BUILD: 'skipped',
+    RESULT_SIGN: 'skipped',
+    RESULT_STABLE: 'skipped',
+    SIGNED: 'false',
+    PATCH_VERSION: '',
+  });
+  assert.equal(blocked.status, 0, blocked.stderr);
+  const ev = JSON.parse(blocked.raw);
+  assert.equal(ev.decision, 'blocked');
+  assert.match(ev.reason, /verify\(failure\)/);
+  assert.match(blocked.summary, /BLOCKED/);
+});
+
+test('summary evidence: same-version already published counts as dedup', () => {
+  const r = runSummary({ ALREADY_PUBLISHED: 'true' });
+  assert.equal(r.status, 0, r.stderr);
+  const ev = JSON.parse(r.raw);
+  assert.equal(ev.decision, 'dedup');
+  assert.match(ev.reason, /already published/);
 });
